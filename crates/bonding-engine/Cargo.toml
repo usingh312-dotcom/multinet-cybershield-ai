@@ -23,6 +23,7 @@ windows-sys.workspace = true
 bonding-server = { path = "../../relay/bonding-server" }
 criterion = { version = "0.5", features = ["html_reports"] }
 interface-discovery = { path = "../interface-discovery" }
+reqwest.workspace = true
 time.workspace = true
 
 [[bench]]

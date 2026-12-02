@@ -27,4 +27,5 @@ Thumbs.db
 # Packaging staging and build outputs
 packaging/staging/
 packaging/output/
+benchmark-output/
 

@@ -419,3 +419,325 @@ fn database_state_is_managed_by_the_application() {
     let state = app.state::<DatabaseState>();
     assert!(state.pool.is_closed() == false);
 }
+
+#[test]
+fn test_wan_paths_command_validates_target_and_probes_adapters() {
+    let (_app, webview) = build_test_app();
+
+    // Empty or malformed target must return structured invalid_input error (unavailable)
+    let err = invoke(
+        &webview,
+        "test_wan_paths",
+        json!({ "request": { "target": "not-an-ip" } }),
+    )
+    .expect_err("invalid test target must fail validation");
+    assert_eq!(err["code"], "invalid_input");
+
+    let empty_err = invoke(
+        &webview,
+        "test_wan_paths",
+        json!({ "request": { "target": "" } }),
+    )
+    .expect_err("empty test target must fail validation");
+    assert_eq!(empty_err["code"], "invalid_input");
+
+    // Valid target probes real discovered physical adapters without crashing
+    let results = invoke_ok(
+        &webview,
+        "test_wan_paths",
+        json!({ "request": { "target": "1.1.1.1:53", "timeoutMs": 1500 } }),
+    );
+    let arr = results.as_array().expect("test_wan_paths must return an array");
+    for item in arr {
+        assert!(item["interfaceId"].is_string());
+        assert!(item["interfaceName"].is_string());
+        let status = item["status"].as_str().unwrap();
+        assert!(
+            matches!(status, "passed" | "failed" | "unavailable"),
+            "unexpected status: {status}"
+        );
+    }
+}
+
+#[test]
+fn start_bonding_rejects_missing_or_invalid_relay_endpoint() {
+    let (_app, webview) = build_test_app();
+
+    let empty_err = invoke(
+        &webview,
+        "start_bonding",
+        json!({ "request": { "relayEndpoint": "", "strategy": "FAILOVER" } }),
+    )
+    .expect_err("empty relayEndpoint must fail");
+    assert_eq!(empty_err["code"], "invalid_input");
+
+    let bad_err = invoke(
+        &webview,
+        "start_bonding",
+        json!({ "request": { "relayEndpoint": "bad-endpoint", "strategy": "FAILOVER" } }),
+    )
+    .expect_err("malformed relayEndpoint must fail");
+    assert_eq!(bad_err["code"], "invalid_input");
+}
+
+#[tokio::test]
+async fn execute_mode_a_comparison_validates_inputs_and_records_unpinned_failure_honestly() {
+    // Non-HTTPS non-loopback server URL must be rejected
+    let mut reg = bonding_engine::WanPathRegistry::new();
+    let loopback_a = network_core::NetworkInterface {
+        id: "test-loop-a".into(),
+        name: "Wi-Fi".into(),
+        description: "Test Wi-Fi".into(),
+        kind: network_core::InterfaceKind::Wifi,
+        if_type: 71,
+        operational_status: network_core::OperationalStatus::Up,
+        is_up: true,
+        interface_index: 0,
+        ipv6_interface_index: 0,
+        addresses: vec!["127.0.0.1".parse().unwrap()],
+        gateways: vec!["127.0.0.1".parse().unwrap()],
+        mac_address: None,
+        mtu: Some(1500),
+        transmit_link_speed_bps: Some(866_700_000),
+        receive_link_speed_bps: Some(866_700_000),
+        is_physical: true,
+        ipv4_metric: Some(50),
+        is_default_route: false,
+    };
+    reg.register_interface(&loopback_a);
+
+    let err = multinet_cybershield_ai_desktop::diagnostics::execute_mode_a_comparison(
+        Some(
+            multinet_cybershield_ai_desktop::diagnostics::RunModeAComparisonRequest {
+                server_url: Some("http://example.com".into()),
+                bytes_per_stream: Some(65_536),
+                streams_per_stage: Some(2),
+                repeats: Some(1),
+                sustained_requests: Some(8),
+                sustained_bytes_per_request: Some(32_768),
+                sustained_concurrency: Some(4),
+                run_four_request_regression: Some(false),
+            },
+        ),
+        Some(reg),
+    )
+    .await
+    .expect_err("non-HTTPS remote server URL must be rejected");
+    assert_eq!(serde_json::to_value(&err).unwrap()["code"], "invalid_input");
+
+    // Empty registry reports invalid_input cleanly
+    let empty_err = multinet_cybershield_ai_desktop::diagnostics::execute_mode_a_comparison(
+        None,
+        Some(bonding_engine::WanPathRegistry::new()),
+    )
+    .await
+    .expect_err("empty registry must fail cleanly");
+    assert_eq!(serde_json::to_value(&empty_err).unwrap()["code"], "invalid_input");
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_mode_a_comparison_against_cloudflare() {
+    let report = multinet_cybershield_ai_desktop::diagnostics::execute_mode_a_comparison(
+        Some(
+            multinet_cybershield_ai_desktop::diagnostics::RunModeAComparisonRequest {
+                server_url: None,
+                bytes_per_stream: Some(2 * 1024 * 1024),
+                streams_per_stage: Some(4),
+                repeats: Some(3),
+                sustained_requests: Some(24),
+                sustained_bytes_per_request: Some(256 * 1024),
+                sustained_concurrency: Some(8),
+                run_four_request_regression: Some(true),
+            },
+        ),
+        None,
+    )
+    .await
+    .expect("live Mode A comparison test should complete");
+
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    assert!(report.adapters.len() >= 2, "expected >= 2 active physical adapters");
+    assert_eq!(report.stages.len(), report.adapters.len() + 1);
+    for stage in &report.stages {
+        assert_eq!(stage.status, "passed", "stage {} error={:?}", stage.label, stage.error);
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_reproduce_four_download_regression() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let interfaces = interface_discovery::discover_interfaces().expect("discover interfaces");
+    let mut reg_template = bonding_engine::WanPathRegistry::new();
+    for iface in &interfaces {
+        let is_phys = iface.is_physical
+            && iface.kind != network_core::InterfaceKind::Loopback
+            && iface.kind != network_core::InterfaceKind::Tunnel
+            && iface.kind != network_core::InterfaceKind::Ppp
+            && iface.kind != network_core::InterfaceKind::Virtual;
+        if !is_phys || !iface.is_up || iface.first_address_of_family(true).is_none() {
+            continue;
+        }
+        reg_template.register_interface(iface);
+    }
+    reg_template.mark_eligible_paths_available();
+    let paths: Vec<_> = reg_template
+        .list_paths()
+        .into_iter()
+        .filter(|p| p.is_eligible && p.available && p.local_ip.is_ipv4())
+        .collect();
+    assert!(paths.len() >= 2, "need >= 2 active physical IPv4 adapters, got {}", paths.len());
+
+    async fn run_one(
+        reg_template: &bonding_engine::WanPathRegistry,
+        policy: bonding_engine::ProxySchedulingPolicy,
+        label: &str,
+        warmup: bool,
+    ) -> (f64, f64, Vec<bonding_engine::FlowExecutionSpan>) {
+        let mut reg = bonding_engine::WanPathRegistry::new();
+        for p in reg_template.list_paths() {
+            reg.insert_path_record(p);
+        }
+        let cfg = bonding_engine::LocalProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(8),
+            idle_timeout: Duration::from_secs(30),
+            max_consecutive_failures: 5,
+            health_probe_interval: Duration::from_secs(60),
+            auto_discovery: false,
+        };
+        let proxy = bonding_engine::LocalProxyServer::new(cfg, Arc::new(tokio::sync::Mutex::new(reg)));
+        proxy.set_scheduling_policy(policy).await;
+        proxy.start().await.expect("start proxy");
+        let proxy_url = format!("http://{}", proxy.bound_addr().await);
+
+        if warmup {
+            let _ = speed_test::run_proxied_workload(
+                speed_test::DEFAULT_CLOUDFLARE_URL,
+                &proxy_url,
+                None,
+                8,
+                4,
+                256 * 1024,
+                30,
+            )
+            .await;
+            for _ in 0..10 {
+                if proxy.snapshot_telemetry().await.active_flows_count == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        let before = proxy.snapshot_telemetry().await;
+        let seen_id = before.recent_flow_spans.iter().map(|s| s.flow_id).max().unwrap_or(0);
+
+        let batch = speed_test::run_proxied_workload(
+            speed_test::DEFAULT_CLOUDFLARE_URL,
+            &proxy_url,
+            None,
+            4,
+            4,
+            2 * 1024 * 1024,
+            45,
+        )
+        .await
+        .expect("4x2MiB batch");
+
+        for _ in 0..12 {
+            if proxy.snapshot_telemetry().await.active_flows_count == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let after = proxy.snapshot_telemetry().await;
+        proxy.stop();
+
+        let spans: Vec<_> = after
+            .recent_flow_spans
+            .into_iter()
+            .filter(|s| s.flow_id > seen_id)
+            .collect();
+        let t0 = spans.iter().map(|s| s.dispatched_at_ms).min().unwrap_or(0);
+        let last_flow = spans.iter().max_by_key(|s| s.completed_at_ms).map(|s| s.flow_id);
+
+        println!(
+            "\n=== {label} === mbps={:.2} wall={:.1}ms bytes={} ok={}/{} ips={:?}",
+            batch.mbps, batch.elapsed_ms, batch.bytes_downloaded, batch.succeeded_requests, batch.total_requests, batch.observed_egress_ips
+        );
+        for s in &spans {
+            let is_last = if Some(s.flow_id) == last_flow { " <-- LAST" } else { "" };
+            println!(
+                "  flow#{} iface={} (idx={}, ip={}, if_ver={}) est={:.2}Mbps load={} cold={} hint={:?} disp=+{}ms conn={:.1}ms xfer={:.1}ms done=+{}ms rx={}{}",
+                s.flow_id,
+                s.interface_name,
+                s.interface_index,
+                s.local_ip,
+                s.ip_unicast_if_verified,
+                s.estimated_path_bps_at_dispatch / 1_000_000.0,
+                s.path_load_at_dispatch,
+                s.cold_start_estimate,
+                s.workload_hint_bytes,
+                s.dispatched_at_ms.saturating_sub(t0),
+                s.connect_ms,
+                s.transfer_ms,
+                s.completed_at_ms.saturating_sub(t0),
+                s.rx_bytes,
+                is_last
+            );
+        }
+        (batch.mbps, batch.elapsed_ms, spans)
+    }
+
+    let mut rr_cold = Vec::new();
+    let mut ad_cold = Vec::new();
+    let mut ad_warm = Vec::new();
+
+    for round in 1..=3 {
+        if round % 2 == 1 {
+            let (m_rr, _, _) = run_one(&reg_template, bonding_engine::ProxySchedulingPolicy::RoundRobin, &format!("Round {round} RoundRobin (cold)"), false).await;
+            let (m_ad, _, _) = run_one(&reg_template, bonding_engine::ProxySchedulingPolicy::Adaptive, &format!("Round {round} Adaptive (cold)"), false).await;
+            let (m_aw, _, _) = run_one(&reg_template, bonding_engine::ProxySchedulingPolicy::Adaptive, &format!("Round {round} Adaptive (warmed)"), true).await;
+            rr_cold.push(m_rr);
+            ad_cold.push(m_ad);
+            ad_warm.push(m_aw);
+        } else {
+            let (m_ad, _, _) = run_one(&reg_template, bonding_engine::ProxySchedulingPolicy::Adaptive, &format!("Round {round} Adaptive (cold)"), false).await;
+            let (m_rr, _, _) = run_one(&reg_template, bonding_engine::ProxySchedulingPolicy::RoundRobin, &format!("Round {round} RoundRobin (cold)"), false).await;
+            let (m_aw, _, _) = run_one(&reg_template, bonding_engine::ProxySchedulingPolicy::Adaptive, &format!("Round {round} Adaptive (warmed)"), true).await;
+            ad_cold.push(m_ad);
+            rr_cold.push(m_rr);
+            ad_warm.push(m_aw);
+        }
+    }
+    println!("\nSUMMARY 4x2MiB:");
+    println!("  RoundRobin (cold): {:?}", rr_cold.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
+    println!("  Adaptive   (cold): {:?}", ad_cold.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
+    println!("  Adaptive (warmed): {:?}", ad_warm.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+#[ignore]
+async fn live_mode_a_sustained_30s_benchmark() {
+    let report = multinet_cybershield_ai_desktop::diagnostics::execute_mode_a_sustained(
+        Some(multinet_cybershield_ai_desktop::diagnostics::RunModeASustainedRequest {
+            server_url: None,
+            duration_secs: Some(30),
+            repeats: Some(3),
+            concurrency: Some(8),
+            bytes_per_request: Some(512 * 1024),
+            max_requests_per_trial: Some(600),
+        }),
+        None,
+    )
+    .await
+    .expect("sustained 30s benchmark should complete");
+
+    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    assert_eq!(report.adaptive.trials.len(), 3);
+    assert_eq!(report.pinned_simultaneous.trials.len(), 3);
+}

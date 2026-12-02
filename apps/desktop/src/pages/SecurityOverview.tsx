@@ -134,10 +134,10 @@ export default function SecurityOverviewPage() {
               <>Backend bridge unavailable — {error}. Security readiness below reflects the static frontend state only.</>
             ) : (
               <>
-                Application foundation {engineOk ? <strong className="font-semibold text-emerald-300">initialized</strong> : <strong className="font-semibold text-ink-primary">not reached</strong>} ·
-                {" "}Database {databaseOk ? <strong className="font-semibold text-emerald-300">initialized</strong> : <strong className="font-semibold text-ink-primary">not reached</strong>} ·
+                Application foundation {engineOk ? <strong className="font-semibold text-emerald-700">initialized</strong> : <strong className="font-semibold text-ink-primary">not reached</strong>} ·
+                {" "}Database {databaseOk ? <strong className="font-semibold text-emerald-700">initialized</strong> : <strong className="font-semibold text-ink-primary">not reached</strong>} ·
                 {" "}Security engine <strong className="font-semibold text-ink-primary">not initialized</strong>. A completed database migration means persistence is ready —
-                {" "}<strong className="font-semibold text-amber-300">it does not mean security protection is active</strong>.
+                {" "}<strong className="font-semibold text-amber-700">it does not mean security protection is active</strong>.
               </>
             )}
           </IntegrationNotice>

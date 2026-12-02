@@ -32,13 +32,13 @@ export function ModuleTabs() {
   return (
     <nav
       aria-label={`${module.label} sections`}
-      className="sticky top-0 z-20 border-b border-charcoal-600/70 bg-charcoal-950/95 px-6 py-2 backdrop-blur"
+      className="sticky top-0 z-20 border-b border-slate-200/80 bg-white/85 px-6 py-2 backdrop-blur"
     >
       <div className="flex items-center gap-2 overflow-x-auto">
-        <span className="hidden shrink-0 text-[10px] font-semibold uppercase tracking-[0.14em] text-ink-muted sm:inline">
+        <span className="hidden shrink-0 text-[10px] font-semibold uppercase tracking-[0.14em] text-slate-500 sm:inline">
           {module.label}
         </span>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1">
           {module.items.map((item, index) => {
             const selected = item.id === active;
             return (
@@ -51,10 +51,10 @@ export function ModuleTabs() {
                 aria-current={selected ? "page" : undefined}
                 tabIndex={selected ? 0 : -1}
                 className={cn(
-                  "whitespace-nowrap rounded-md px-2.5 py-1 text-[13px] transition",
+                  "whitespace-nowrap rounded-lg px-3 py-1 text-[13px] font-medium transition",
                   selected
-                    ? "bg-cyan-400/12 text-ink-primary shadow-glow"
-                    : "text-ink-secondary hover:bg-charcoal-800 hover:text-ink-primary focus:bg-charcoal-800"
+                    ? "bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-sm"
+                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus:bg-slate-100"
                 )}
               >
                 {item.label}

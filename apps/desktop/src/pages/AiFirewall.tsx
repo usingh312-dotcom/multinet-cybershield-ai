@@ -177,9 +177,9 @@ export default function AiFirewallPage() {
                 </li>
               ))}
             </ol>
-            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-900/40 bg-amber-900/10 p-3">
-              <IconBell size={14} className="mt-0.5 shrink-0 text-amber-300" />
-              <span className="text-[11px] leading-4 text-amber-200">Integration pending — no proposal exists, so Approve / Reject stay disabled. Approval requires a verified engine finding, structured SecurityPolicy validation and your explicit decision. Execution belongs to the authorized backend only.</span>
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <IconBell size={14} className="mt-0.5 shrink-0 text-amber-600" />
+              <span className="text-[11px] leading-4 text-amber-800">Integration pending — no proposal exists, so Approve / Reject stay disabled. Approval requires a verified engine finding, structured SecurityPolicy validation and your explicit decision. Execution belongs to the authorized backend only.</span>
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
               <Button disabled disabledReason="No proposal exists to approve — requires the AI provider, verified evidence and policy validation.">Approve</Button>
@@ -245,15 +245,15 @@ export default function AiFirewallPage() {
         </div>
         <div>
           <SectionHeader title="AI firewall safety policy" description="Non-negotiable boundaries — enforced by architecture, not convention." />
-          <div className="rounded-xl2 border border-amber-900/30 bg-amber-900/5 p-4">
+          <div className="rounded-xl2 border border-amber-200 bg-amber-50/80 p-4">
             <div className="flex items-center gap-2">
-              <IconShield size={14} className="text-amber-400" />
-              <span className="text-xs font-semibold text-amber-200">AI firewall operating rules</span>
+              <IconShield size={14} className="text-amber-600" />
+              <span className="text-xs font-semibold text-amber-800">AI firewall operating rules</span>
             </div>
             <ul className="mt-2.5 space-y-1.5">
               {safetyPolicy.map((rule) => (
                 <li key={rule} className="flex items-start gap-2 text-[11px] leading-4 text-ink-secondary">
-                  <IconCheck size={12} className="mt-0.5 shrink-0 text-amber-400" aria-hidden="true" />
+                  <IconCheck size={12} className="mt-0.5 shrink-0 text-amber-600" aria-hidden="true" />
                   {rule}
                 </li>
               ))}

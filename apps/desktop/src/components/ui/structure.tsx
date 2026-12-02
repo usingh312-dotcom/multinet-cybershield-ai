@@ -31,18 +31,18 @@ type PageHeaderProps = {
 
 export function PageHeader({ title, subtitle, actions, icon }: PageHeaderProps) {
   return (
-    <div className="relative flex flex-wrap items-end justify-between gap-3 rounded-xl3 border border-charcoal-600 bg-surface px-5 py-4 shadow-panel">
-      <div className="pointer-events-none absolute inset-y-0 left-0 w-1 rounded-l-xl3 bg-gradient-to-b from-accent-cyan via-blue-500 to-transparent drop-shadow-[0_0_6px_rgba(0,229,255,0.55)]" />
-      <div className="pointer-events-none absolute -right-16 -top-16 h-40 w-40 rounded-full bg-accent-cyan/6 blur-3xl" />
+    <div className="relative overflow-hidden flex flex-wrap items-end justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white px-5 py-4 shadow-panel">
+      <div className="pointer-events-none absolute inset-y-0 left-0 w-1 rounded-l-2xl bg-gradient-to-b from-[#2563EB] via-[#0EA5E9] to-transparent" />
+      <div className="pointer-events-none absolute -right-12 -top-12 h-40 w-40 rounded-full bg-sky-400/10 blur-3xl" />
       <div className="relative flex items-start gap-3">
         {icon && (
-          <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl2 border border-cyan-400/30 bg-gradient-to-b from-cyan-400/15 to-blue-700/10 text-accent-cyan shadow-glow">
+          <span className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl2 border border-sky-200 bg-gradient-to-br from-sky-50 to-blue-50 text-blue-600 shadow-sm">
             {icon}
           </span>
         )}
         <div>
-          <h1 className={cn("font-semibold tracking-tight text-ink-primary", icon ? "text-xl" : "text-xl")}>{title}</h1>
-          <p className="mt-1 max-w-2xl text-sm text-ink-secondary">{subtitle}</p>
+          <h1 className={cn("font-bold tracking-tight text-slate-900", icon ? "text-xl" : "text-xl")}>{title}</h1>
+          <p className="mt-1 max-w-2xl text-sm text-slate-600">{subtitle}</p>
         </div>
       </div>
       {actions && <div className="relative flex items-center gap-2">{actions}</div>}

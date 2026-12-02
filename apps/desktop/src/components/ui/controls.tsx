@@ -1,37 +1,47 @@
-import type { ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
 import { cn } from "../../lib/cn";
 import { IconInfo } from "./icons";
 
 const variants = {
-  primary: "border-transparent bg-gradient-to-r from-blue-700 via-accent-blue to-cyan-500 text-white shadow-glow hover:brightness-110 focus:brightness-110",
-  secondary: "border-charcoal-600 bg-charcoal-800 text-ink-primary hover:bg-charcoal-750 focus:bg-charcoal-750",
-  ghost: "border-transparent bg-transparent text-ink-secondary hover:text-accent-cyan focus:text-accent-cyan"
+  primary: "border-transparent bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-[0_4px_14px_rgba(37,99,235,0.24)] hover:brightness-105 focus:brightness-105",
+  secondary: "border-slate-200 bg-white text-slate-700 shadow-sm hover:bg-slate-50 focus:bg-slate-50",
+  ghost: "border-transparent bg-transparent text-slate-600 hover:bg-slate-100 hover:text-blue-600 focus:text-blue-600",
+  danger: "border-red-200 bg-red-50 text-red-700 hover:bg-red-100 focus:bg-red-100"
 } as const;
 
-type ButtonProps = {
+const sizes = {
+  sm: "h-7 px-2.5 text-[11px]",
+  md: "h-8 px-3 text-xs",
+  lg: "h-9 px-3.5 text-sm"
+} as const;
+
+type ButtonProps = Omit<ButtonHTMLAttributes<HTMLButtonElement>, "onClick" | "disabled" | "className" | "type"> & {
   children: ReactNode;
   onClick?: () => void;
   variant?: keyof typeof variants;
+  size?: keyof typeof sizes;
   disabled?: boolean;
   disabledReason?: string;
   icon?: ReactNode;
   className?: string;
 };
 
-export function Button({ children, onClick, variant = "secondary", disabled = false, disabledReason, icon, className }: ButtonProps) {
+export function Button({ children, onClick, variant = "secondary", size = "md", disabled = false, disabledReason, icon, className, title, ...rest }: ButtonProps) {
   const effectiveVariant = disabled ? variant === "primary" ? "secondary" : variant : variant;
   return (
     <button
       type="button"
       onClick={disabled ? undefined : onClick}
       aria-disabled={disabled}
-      title={disabled ? disabledReason : undefined}
+      title={disabled ? disabledReason : title}
       className={cn(
-        "inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition disabled:cursor-not-allowed",
+        "inline-flex items-center gap-1.5 rounded-lg border font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan/70 focus-visible:ring-offset-1 focus-visible:ring-offset-charcoal-950 disabled:cursor-not-allowed",
+        sizes[size],
         variants[effectiveVariant as keyof typeof variants],
         className,
         disabled && "cursor-not-allowed border-charcoal-600 bg-charcoal-800/50 text-ink-muted opacity-70"
       )}
+      {...rest}
     >
       {icon}
       {children}
@@ -42,11 +52,11 @@ export function Button({ children, onClick, variant = "secondary", disabled = fa
 type BadgeTone = "neutral" | "ok" | "warn" | "danger" | "accent";
 
 const badgeTones: Record<BadgeTone, string> = {
-  neutral: "border-charcoal-600 bg-charcoal-800 text-ink-secondary",
-  ok: "border-emerald-900/60 bg-emerald-900/30 text-emerald-300",
-  warn: "border-amber-900/60 bg-amber-900/25 text-amber-300",
-  danger: "border-red-900/60 bg-red-900/25 text-red-300",
-  accent: "border-cyan-400/40 bg-cyan-400/10 text-cyan-300"
+  neutral: "border-slate-200 bg-slate-100 text-slate-600",
+  ok: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  warn: "border-amber-200 bg-amber-50 text-amber-700",
+  danger: "border-red-200 bg-red-50 text-red-700",
+  accent: "border-sky-200 bg-sky-50 text-sky-700"
 };
 
 export function Badge({ children, tone = "neutral", className }: { children: ReactNode; tone?: BadgeTone; className?: string }) {
@@ -67,7 +77,7 @@ export function KeyValue({ label, value, mono = false }: KeyValueProps) {
   return (
     <div className="flex items-baseline justify-between gap-6 border-b border-charcoal-600/60 py-2 last:border-0">
       <span className="text-xs text-ink-secondary">{label}</span>
-      <span className={cn("text-xs text-ink-primary", mono && "font-mono")}>{value}</span>
+      <span className={cn("text-xs text-ink-primary", mono && "font-mono tabular-nums")}>{value}</span>
     </div>
   );
 }

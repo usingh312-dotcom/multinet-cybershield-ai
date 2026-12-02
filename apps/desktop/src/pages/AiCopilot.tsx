@@ -191,9 +191,9 @@ export default function AiCopilotPage() {
                 </li>
               ))}
             </ol>
-            <div className="mt-3 flex items-center gap-2 rounded-lg border border-amber-900/40 bg-amber-900/10 p-3">
-              <IconBell size={14} className="shrink-0 text-amber-300" />
-              <span className="text-[11px] leading-4 text-amber-200">Integration pending — no proposal exists, so approve/reject controls stay disabled. Execution requires a validated finding, policy validation and your explicit approval.</span>
+            <div className="mt-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <IconBell size={14} className="shrink-0 text-amber-600" />
+              <span className="text-[11px] leading-4 text-amber-800">Integration pending — no proposal exists, so approve/reject controls stay disabled. Execution requires a validated finding, policy validation and your explicit approval.</span>
             </div>
             <div className="mt-3 flex gap-2">
               <Button disabled disabledReason="No proposal exists to approve — requires the AI backend and human review loop.">Approve</Button>

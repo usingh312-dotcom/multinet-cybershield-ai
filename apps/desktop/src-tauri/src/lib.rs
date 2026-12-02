@@ -206,7 +206,25 @@ pub fn build_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         diagnostics::start_speed_test,
         diagnostics::get_speed_test_status,
         diagnostics::cancel_speed_test,
-        diagnostics::get_speed_test_history
+        diagnostics::get_speed_test_history,
+        diagnostics::get_bonding_status,
+        diagnostics::list_wan_paths,
+        diagnostics::start_bonding,
+        diagnostics::stop_bonding,
+        diagnostics::set_bonding_strategy,
+        diagnostics::set_wan_path_excluded,
+        diagnostics::get_peer_share_status,
+        diagnostics::generate_peer_pairing_code,
+        diagnostics::revoke_peer,
+        diagnostics::set_peer_emergency_stop,
+        diagnostics::start_local_proxy,
+        diagnostics::stop_local_proxy,
+        diagnostics::set_local_proxy_policy,
+        diagnostics::reset_local_proxy_scheduler_state,
+        diagnostics::get_local_proxy_status,
+        diagnostics::test_wan_paths,
+        diagnostics::run_mode_a_comparison_test,
+        diagnostics::run_mode_a_sustained_test
     ])
 }
 
@@ -237,10 +255,25 @@ pub fn run() {
                 Arc::clone(&diagnostics),
                 database_state.pool.clone(),
             );
+
+            // Auto-start Direct Local Multi-WAN Proxy on 127.0.0.1:10808 on launch
+            let diag_proxy = Arc::clone(&diagnostics);
+            tauri::async_runtime::spawn(async move {
+                let _ = diagnostics::try_auto_start_proxy(&diag_proxy, 10808).await;
+            });
+
             app.manage(SecurityState { policy });
             app.manage(database_state);
             app.manage(diagnostics);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let app = window.app_handle();
+                if let Some(diag) = app.try_state::<Arc<diagnostics::DiagnosticsState>>() {
+                    diagnostics::shutdown_local_proxy(&diag);
+                }
+            }
         })
         .run(tauri::generate_context!())
         .expect("error while running MultiNet CyberShield AI");

@@ -228,9 +228,9 @@ export default function EndpointSecurityPage() {
                 </Button>
               ))}
             </div>
-            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-900/40 bg-amber-900/10 p-3">
-              <IconBell size={14} className="mt-0.5 shrink-0 text-amber-300" />
-              <span className="text-[11px] leading-4 text-amber-200">
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+              <IconBell size={14} className="mt-0.5 shrink-0 text-amber-600" />
+              <span className="text-[11px] leading-4 text-amber-800">
                 Endpoint containment requires validated evidence, security-policy validation (SecurityPolicy / HumanApprovalPolicy) and explicit human approval.
                 This build never terminates processes, quarantines files or isolates devices.
               </span>

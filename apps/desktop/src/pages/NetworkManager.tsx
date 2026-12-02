@@ -40,6 +40,9 @@ const interfaceColumns: DataTableColumn<InterfaceRow>[] = [
         <Badge tone={row.interface.isPhysical ? "ok" : "neutral"}>
           {row.interface.isPhysical ? "physical" : "virtual"}
         </Badge>
+        {row.interface.isDefaultRoute && (
+          <Badge tone="accent">default route</Badge>
+        )}
       </div>
     )
   },
@@ -195,12 +198,34 @@ export default function NetworkManagerPage() {
             variation={interfacesState === "ready" ? "ok" : "idle"}
             hint="Adapters the operating system currently reports as up."
           />
-          <StatusCard
-            title="Default Network Route"
-            value={interfacesState === "ready" ? "Not reported" : "Unavailable"}
-            variation="idle"
-            hint="Route inspection is not implemented by the diagnostics backend yet."
-          />
+          {(() => {
+            const defaultRoute = interfaces.find((i) => i.isDefaultRoute);
+            return (
+              <StatusCard
+                title="Default Network Route"
+                value={
+                  interfacesState === "ready"
+                    ? defaultRoute
+                      ? defaultRoute.name
+                      : "No default route"
+                    : "Unavailable"
+                }
+                sub={
+                  defaultRoute?.gateways && defaultRoute.gateways.length > 0
+                    ? `via ${defaultRoute.gateways[0]}`
+                    : defaultRoute
+                      ? `Index ${defaultRoute.interfaceIndex}`
+                      : undefined
+                }
+                variation={defaultRoute ? "ok" : "idle"}
+                hint={
+                  defaultRoute
+                    ? `Primary IPv4 route active on interface ${defaultRoute.name} (index ${defaultRoute.interfaceIndex}, metric ${defaultRoute.ipv4Metric ?? "auto"}).`
+                    : "Live route table does not contain an active 0.0.0.0/0 default gateway."
+                }
+              />
+            );
+          })()}
           <StatusCard
             title="Network Monitoring Status"
             value={snapshot ? (snapshot.monitorActive ? "Running" : "Stopped") : "Unavailable"}

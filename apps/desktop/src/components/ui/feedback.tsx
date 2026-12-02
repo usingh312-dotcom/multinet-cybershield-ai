@@ -5,10 +5,10 @@ import { IconAlert, IconCheck, IconInfo } from "./icons";
 export type StatusVariation = "ok" | "idle" | "warn" | "danger";
 
 const variationStyles: Record<StatusVariation, { dot: string; label: string }> = {
-  ok: { dot: "bg-accent-neon shadow-glowGreen", label: "text-emerald-300" },
+  ok: { dot: "bg-accent-neon shadow-glowGreen", label: "text-status-ok" },
   idle: { dot: "bg-status-idle", label: "text-ink-secondary" },
-  warn: { dot: "bg-status-warn", label: "text-amber-300" },
-  danger: { dot: "bg-status-danger", label: "text-red-300" }
+  warn: { dot: "bg-status-warn", label: "text-status-warn" },
+  danger: { dot: "bg-status-danger", label: "text-status-danger" }
 };
 
 type StatusIndicatorProps = {
@@ -41,15 +41,15 @@ type StatusCardProps = {
 
 export function StatusCard({ title, value, sub, variation, hint, icon }: StatusCardProps) {
   return (
-    <div className="flex flex-col gap-2 rounded-xl3 border border-charcoal-600 bg-surface p-3.5 shadow-panel transition hover:border-cyan-400/25">
+    <div className="flex flex-col gap-2 rounded-xl3 border border-charcoal-600 bg-surface p-3.5 shadow-panel transition hover:border-accent-cyan/25">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-ink-muted">{title}</span>
-        {icon && <span className="text-ink-muted">{icon}</span>}
+        <span className="text-[10px] font-semibold uppercase tracking-[0.16em] text-ink-secondary">{title}</span>
+        {icon && <span className="text-ink-secondary">{icon}</span>}
       </div>
       <div className="flex items-baseline gap-2">
         <div className="flex flex-col gap-1">
-          <span className="text-base font-semibold text-ink-primary">{value}</span>
-          {sub && <span className="text-[10px] leading-none text-ink-muted">{sub}</span>}
+          <span className="text-base font-semibold text-ink-primary font-mono tabular-nums">{value}</span>
+          {sub && <span className="text-[10px] leading-none text-ink-secondary font-mono tabular-nums">{sub}</span>}
         </div>
         <StatusIndicator variation={variation} label={variationLabel(variation)} />
       </div>
@@ -84,7 +84,7 @@ type EngineStatusCardProps = {
 
 export function EngineStatusCard({ name, badge, badgeVariation, description, points }: EngineStatusCardProps) {
   return (
-    <div className="flex flex-col gap-2.5 rounded-xl3 border border-charcoal-600 bg-surface p-4 shadow-panel transition hover:border-cyan-400/25">
+    <div className="flex flex-col gap-2.5 rounded-xl3 border border-charcoal-600 bg-surface p-4 shadow-panel transition hover:border-accent-cyan/25">
       <div className="flex items-center justify-between gap-2">
         <span className="text-sm font-semibold text-ink-primary">{name}</span>
         <StatusIndicator variation={badgeVariation} label={badge} />
@@ -112,10 +112,10 @@ type EmptyStateProps = {
 
 export function EmptyState({ icon, title, description, action }: EmptyStateProps) {
   return (
-    <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-cyan-400/20 bg-charcoal-900/40 px-6 py-8 text-center">
-      {icon && <div className="rounded-xl2 border border-cyan-400/25 bg-cyan-400/8 p-2.5 text-accent-cyan">{icon}</div>}
-      <div className="text-sm font-medium text-ink-primary">{title}</div>
-      <p className="max-w-md text-xs leading-5 text-ink-secondary">{description}</p>
+    <div className="flex h-full min-h-[140px] flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-slate-300 bg-white/70 px-6 py-8 text-center">
+      {icon && <div className="rounded-xl2 border border-sky-200 bg-sky-50 p-2.5 text-blue-600">{icon}</div>}
+      <div className="text-sm font-semibold text-slate-900">{title}</div>
+      <p className="max-w-md text-xs leading-5 text-slate-600">{description}</p>
       {action}
     </div>
   );

@@ -211,10 +211,10 @@ export default function IncidentResponsePage() {
         </div>
         <div>
           <SectionHeader title="Incident response workflow" description="End-to-end lifecycle — target architecture, not a running system." action={<Badge tone="warn">preview — not operational</Badge>} />
-          <div className="rounded-xl2 border border-amber-900/30 bg-amber-900/5 p-4">
+          <div className="rounded-xl2 border border-amber-200 bg-amber-50/80 p-4">
             <div className="flex items-center gap-2">
-              <IconShield size={14} className="text-amber-400" />
-              <span className="text-xs font-semibold text-amber-200">Incident Response Architecture Preview — Not Operational</span>
+              <IconShield size={14} className="text-amber-600" />
+              <span className="text-xs font-semibold text-amber-800">Incident Response Architecture Preview — Not Operational</span>
             </div>
             <ol className="mt-3 space-y-1.5">
               {workflowSteps.map((step, index) => (
@@ -239,9 +239,9 @@ export default function IncidentResponsePage() {
               </Button>
             ))}
           </div>
-          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-900/40 bg-amber-900/10 p-3">
-            <IconBell size={14} className="mt-0.5 shrink-0 text-amber-300" />
-            <span className="text-[11px] leading-4 text-amber-200">
+          <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
+            <IconBell size={14} className="mt-0.5 shrink-0 text-amber-600" />
+            <span className="text-[11px] leading-4 text-amber-800">
               Any defensive response requires validated evidence, structured SecurityPolicy checks, your explicit approval, authorized backend execution, an audit record and rollback where technically feasible.
               This build never isolates a device, blocks an IP address or modifies firewall rules.
             </span>

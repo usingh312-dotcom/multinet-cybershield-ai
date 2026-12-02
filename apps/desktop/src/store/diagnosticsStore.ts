@@ -169,6 +169,9 @@ export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
     try {
       const id = await startSpeedTest(request);
       set({ speedRunId: id, speedState: "ready" });
+      if (id) {
+        await get().pollSpeedTest(id);
+      }
       return id;
     } catch (error) {
       set({
@@ -227,6 +230,8 @@ export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
  */
 export function resetDiagnosticsStore(): void {
   useDiagnosticsStore.setState({
+    nativeRuntime: detectNativeRuntime().isTauri,
+    previewMessage: detectNativeRuntime().previewMessage,
     interfaces: [],
     interfacesState: "idle",
     interfacesError: null,

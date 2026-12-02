@@ -178,7 +178,7 @@ export default function SettingsPage() {
           {section === "security" && (
             <section>
               <SectionHeader title="Security" description="Monitoring preferences and approval requirements. Restrictions are never weakened." />
-              <div className="rounded-xl2 border border-amber-900/30 bg-amber-900/5 p-4 text-[11px] leading-5 text-amber-200">
+              <div className="rounded-xl2 border border-amber-200 bg-amber-50 p-4 text-[11px] leading-5 text-amber-800">
                 Defensive actions — process termination, endpoint isolation, firewall rules, DNS changes, blocklists — always require validated evidence, structured SecurityPolicy checks, explicit human approval, authorized backend execution, an audit record and rollback where technically feasible. These settings cannot bypass that chain.
               </div>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">

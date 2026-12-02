@@ -213,6 +213,9 @@ export type BackendInterface = {
   macAddress: string | null;
   mtu: number | null;
   linkSpeedBps: number | null;
+  gateways?: string[];
+  ipv4Metric?: number | null;
+  isDefaultRoute?: boolean;
 };
 
 /** `diagnostics::TrafficInterfaceDto` */
@@ -380,3 +383,430 @@ export async function cancelSpeedTest(id: string): Promise<void> {
 export async function getSpeedTestHistory(): Promise<BackendSpeedTestHistoryEntry[]> {
   return invokeNative<BackendSpeedTestHistoryEntry[]>("get_speed_test_history");
 }
+
+// ---------------------------------------------------------------------------
+// Multi-WAN Bonding Contracts
+// ---------------------------------------------------------------------------
+
+export type BackendWanPath = {
+  pathId: string;
+  interfaceId: string;
+  interfaceName: string;
+  macAddress: string | null;
+  kind: string;
+  localIp: string;
+  gatewayIp: string | null;
+  mtu: number;
+  state: string;
+  available: boolean;
+  rttMs: number;
+  lossPct: number;
+  jitterMs: number;
+  estimatedBandwidthBps: number;
+  lastHealthCheckMs: number;
+  consecutiveFailures: number;
+  lastError: string | null;
+  txBytes: number;
+  ackedBytes: number;
+  adapterGuid: string;
+  interfaceIndex: number;
+  relayObservedIp: string | null;
+  authenticated: boolean;
+  relayReachable: boolean;
+  isEligible: boolean;
+  physicalLink: string;
+  bondingState: string;
+};
+
+export type BackendFailoverEvent = {
+  timestampMs: number;
+  fromState: string;
+  toState: string;
+  triggerPathId: string | null;
+  reason: string;
+};
+
+export type BackendBondingStatus = {
+  state: string;
+  sessionId: string | null;
+  relayEndpoint: string | null;
+  strategy: string;
+  activePathsCount: number;
+  authenticatedPathsCount: number;
+  healthyPathsCount: number;
+  totalTxBytes: number;
+  totalRxBytes: number;
+  aggregatedThroughputBps: number;
+  uptimeSeconds: number;
+  lastEvent: BackendFailoverEvent | null;
+};
+
+export type StartBondingOptions = {
+  relayEndpoint?: string;
+  strategy?: string;
+  selectedPaths?: string[];
+};
+
+export async function getBondingStatus(): Promise<BackendBondingStatus> {
+  return invokeNative<BackendBondingStatus>("get_bonding_status");
+}
+
+export async function listWanPaths(): Promise<BackendWanPath[]> {
+  return invokeNative<BackendWanPath[]>("list_wan_paths");
+}
+
+export async function startBonding(options?: StartBondingOptions): Promise<BackendBondingStatus> {
+  return invokeNative<BackendBondingStatus>("start_bonding", { request: options });
+}
+
+export async function stopBonding(): Promise<BackendBondingStatus> {
+  return invokeNative<BackendBondingStatus>("stop_bonding");
+}
+
+export async function setBondingStrategy(strategy: string): Promise<void> {
+  return invokeNative<void>("set_bonding_strategy", { strategy });
+}
+
+export async function setWanPathExcluded(pathId: string, excluded: boolean): Promise<BackendBondingStatus> {
+  return invokeNative<BackendBondingStatus>("set_wan_path_excluded", { pathId, excluded });
+}
+
+// ---------------------------------------------------------------------------
+// Direct Local Multi-WAN Proxy Contracts (Mode A)
+// ---------------------------------------------------------------------------
+
+export type FailoverRecord = {
+  timestampMs: number;
+  failedPathId: string;
+  failedAdapterName: string;
+  fallbackPathId: string;
+  fallbackAdapterName: string;
+  detectionLatencyMs: number;
+  reason: string;
+};
+
+export type FlowDiagnosticRecord = {
+  flowId: number;
+  timestampMs: number;
+  protocol: string;
+  targetDest: string;
+  resolvedIp?: string | null;
+  selectedPathId?: string | null;
+  selectedInterfaceName?: string | null;
+  selectedIfIndex?: number | null;
+  localIp?: string | null;
+  socketBindResult: string;
+  setsockoptResult?: string | null;
+  getsockoptReadback?: number | null;
+  rawOsError?: number | null;
+  ioError?: string | null;
+  connectLatencyMs: number;
+  totalAttemptDurationMs: number;
+  failoverAttempted: boolean;
+  failoverOutcome?: string | null;
+  success: boolean;
+};
+
+export type LocalProxyTelemetry = {
+  isRunning: boolean;
+  listenAddr: string;
+  activeFlowsCount: number;
+  totalFlowsCount: number;
+  socks5FlowsCount: number;
+  httpConnectFlowsCount: number;
+  totalTxBytes: number;
+  totalRxBytes: number;
+  perPathActiveFlows: Record<string, number>;
+  perPathTotalFlows: Record<string, number>;
+  perPathTxBytes: Record<string, number>;
+  perPathRxBytes: Record<string, number>;
+  failoverEventsCount: number;
+  lastFailoverEvent: FailoverRecord | null;
+  p50FailoverLatencyMs: number;
+  p95FailoverLatencyMs: number;
+  p99FailoverLatencyMs: number;
+  healthyPathsCount?: number;
+  sampledAtMs?: number;
+  recentFlowDiagnostics?: FlowDiagnosticRecord[];
+  floorGuardForcedTotal?: number;
+  floorGuardExploreTotal?: number;
+};
+
+export type WanPathTestStatus = "passed" | "failed" | "unavailable";
+
+export type WanPathTestResult = {
+  pathId: string;
+  interfaceId: string;
+  interfaceName: string;
+  interfaceIndex: number;
+  localIp: string;
+  target: string;
+  status: WanPathTestStatus;
+  rttMs: number | null;
+  ipUnicastIfVerified: boolean;
+  reason: string | null;
+  testedAtMs: number;
+};
+
+export type TestWanPathsOptions = {
+  target?: string;
+  interfaceIds?: string[];
+  timeoutMs?: number;
+};
+
+export async function startLocalProxy(listenPort?: number): Promise<LocalProxyTelemetry> {
+  return invokeNative<LocalProxyTelemetry>("start_local_proxy", { listenPort });
+}
+
+export type LocalProxySchedulingPolicy =
+  | "adaptive"
+  | "round_robin"
+  | "balanced_equal_share";
+
+export async function setLocalProxyPolicy(
+  policy: LocalProxySchedulingPolicy,
+): Promise<LocalProxySchedulingPolicy> {
+  return invokeNative<LocalProxySchedulingPolicy>("set_local_proxy_policy", { policy });
+}
+
+/** Benchmark-only: clears scheduler throughput, peak, debt, and floor-guard counters. */
+export async function resetLocalProxySchedulerState(): Promise<void> {
+  return invokeNative<void>("reset_local_proxy_scheduler_state");
+}
+
+export async function stopLocalProxy(): Promise<void> {
+  return invokeNative<void>("stop_local_proxy");
+}
+
+export async function getLocalProxyStatus(): Promise<LocalProxyTelemetry> {
+  return invokeNative<LocalProxyTelemetry>("get_local_proxy_status");
+}
+
+export async function testWanPaths(options?: TestWanPathsOptions): Promise<WanPathTestResult[]> {
+  return invokeNative<WanPathTestResult[]>("test_wan_paths", { request: options });
+}
+
+export type RunModeAComparisonOptions = {
+  serverUrl?: string;
+  bytesPerStream?: number;
+  streamsPerStage?: number;
+  repeats?: number;
+  sustainedRequests?: number;
+  sustainedBytesPerRequest?: number;
+  sustainedConcurrency?: number;
+  runFourRequestRegression?: boolean;
+};
+
+export type ModeAComparisonAdapter = {
+  pathId: string;
+  interfaceId: string;
+  interfaceName: string;
+  interfaceIndex: number;
+  localIp: string;
+  kind: string;
+  linkSpeedBps: number | null;
+};
+
+export type ModeAAdapterTraffic = {
+  pathId: string;
+  interfaceId: string;
+  interfaceName: string;
+  interfaceIndex: number;
+  localIp: string;
+  flows: number;
+  rxBytes: number;
+  txBytes: number;
+  totalBytes: number;
+  attributedPayloadBytes: number;
+  sharePct: number;
+  contributionMbps: number;
+  activeTransferMs: number;
+  occupiedMs: number;
+  idleGapMs: number;
+  idleGapWhileQueuedMs: number;
+  tailIdleMs: number;
+  avgConnectMs: number;
+  maxConnectMs: number;
+  maxFlowMs: number;
+  ipUnicastIfVerifiedFlows: number;
+};
+
+export type ModeATrialTelemetry = {
+  trialIndex: number;
+  mbps: number;
+  sharedWallMs: number;
+  verifiedPayloadBytes: number;
+  succeededRequests: number;
+  failedRequests: number;
+  incompleteRequests: number;
+  lastDispatchOffsetMs: number;
+  spanWindowMs: number;
+  perAdapter: ModeAAdapterTraffic[];
+};
+
+export type ModeAComparisonStage = {
+  id: string;
+  label: string;
+  kind: string;
+  policy: string;
+  mbps: number;
+  minMbps: number;
+  maxMbps: number;
+  stdDevMbps: number;
+  trialMbps: number[];
+  medianTrialIndex: number;
+  slowestTrialIndex: number;
+  trials: ModeATrialTelemetry[];
+  bytesDownloaded: number;
+  elapsedMs: number;
+  succeededRequests: number;
+  failedRequests: number;
+  incompleteRequests: number;
+  totalRequests: number;
+  concurrency: number;
+  repeats: number;
+  observedEgressIps: string[];
+  status: "passed" | "partial" | "failed";
+  isSlow: boolean;
+  error: string | null;
+  perAdapterTraffic: ModeAAdapterTraffic[];
+  medianTrialPerAdapterTraffic: ModeAAdapterTraffic[];
+  slowestTrialPerAdapterTraffic: ModeAAdapterTraffic[];
+};
+
+export type ModeAComparisonReport = {
+  testedAtMs: number;
+  serverUrl: string;
+  bytesPerStream: number;
+  streamsPerStage: number;
+  repeats: number;
+  sustainedRequests: number;
+  sustainedBytesPerRequest: number;
+  sustainedConcurrency: number;
+  status: "passed" | "partial" | "single_link_only" | "failed";
+  adapters: ModeAComparisonAdapter[];
+  stages: ModeAComparisonStage[];
+  pinnedSimultaneousStage: ModeAComparisonStage | null;
+  legacyCombinedStage: ModeAComparisonStage | null;
+  fourRequestBefore: ModeAComparisonStage | null;
+  fourRequestAfter: ModeAComparisonStage | null;
+  fasterSingleLabel: string | null;
+  fasterSingleMbps: number | null;
+  estimatedSumMbps: number | null;
+  pinnedSimultaneousMbps: number | null;
+  combinedMbps: number | null;
+  legacyCombinedMbps: number | null;
+  beforeAfterDeltaMbps: number | null;
+  beforeAfterGainPct: number | null;
+  speedDeltaMbps: number | null;
+  speedGainPct: number | null;
+  isSlowerThanBestSingle: boolean;
+  egressIpAmbiguous: boolean;
+  egressIpWarning: string | null;
+  verdictLabel: string;
+  verdictDetail: string;
+  dualRunPerAdapterTraffic: ModeAAdapterTraffic[];
+  totalPerAdapterTraffic: ModeAAdapterTraffic[];
+};
+
+export async function runModeAComparisonTest(
+  options?: RunModeAComparisonOptions
+): Promise<ModeAComparisonReport> {
+  return invokeNative<ModeAComparisonReport>("run_mode_a_comparison_test", {
+    request: options,
+  });
+}
+
+export type RunModeASustainedOptions = {
+  serverUrl?: string;
+  durationSecs?: number;
+  repeats?: number;
+  concurrency?: number;
+  bytesPerRequest?: number;
+  maxRequestsPerTrial?: number;
+};
+
+export type ModeASustainedTrial = {
+  trialIndex: number;
+  policy: string;
+  durationSecs: number;
+  mbps: number;
+  verifiedWindowBytes: number;
+  totalVerifiedBytes: number;
+  succeededRequests: number;
+  failedRequests: number;
+  incompleteRequests: number;
+  totalRequests: number;
+  oneSecondMbps: number[];
+  secondsAtOrAbove50Mbps: number;
+  observedEgressIps: string[];
+  firstError: string | null;
+  perAdapter: ModeAAdapterTraffic[];
+};
+
+export type ModeASustainedPolicySummary = {
+  policy: string;
+  label: string;
+  medianMbps: number;
+  minMbps: number;
+  maxMbps: number;
+  medianTrialIndex: number;
+  totalSecondsAtOrAbove50Mbps: number;
+  totalIntervals: number;
+  trials: ModeASustainedTrial[];
+  medianTrialPerAdapter: ModeAAdapterTraffic[];
+};
+
+export type ModeASustainedReport = {
+  testedAtMs: number;
+  serverUrl: string;
+  durationSecs: number;
+  repeats: number;
+  concurrency: number;
+  bytesPerRequest: number;
+  adapters: ModeAComparisonAdapter[];
+  adaptive: ModeASustainedPolicySummary;
+  pinnedSimultaneous: ModeASustainedPolicySummary;
+  totalMobileDataBytes: number;
+  egressIpAmbiguous: boolean;
+  egressIpWarning: string | null;
+};
+
+export async function runModeASustainedTest(
+  options?: RunModeASustainedOptions
+): Promise<ModeASustainedReport> {
+  return invokeNative<ModeASustainedReport>("run_mode_a_sustained_test", {
+    request: options,
+  });
+}
+
+export type PairedPeer = {
+  peerId: string;
+  deviceName: string;
+  pairedAtUnixMs: number;
+  bandwidthQuotaMbps: number;
+  isActive: boolean;
+};
+
+export type PeerShareStatus = {
+  emergencyStopActive: boolean;
+  activePairingCode: string | null;
+  trustedPeers: PairedPeer[];
+};
+
+export async function getPeerShareStatus(): Promise<PeerShareStatus> {
+  return invokeNative<PeerShareStatus>("get_peer_share_status");
+}
+
+export async function generatePeerPairingCode(ttlSeconds?: number): Promise<string> {
+  return invokeNative<string>("generate_peer_pairing_code", { ttlSeconds });
+}
+
+export async function revokePeer(peerId: string): Promise<void> {
+  return invokeNative<void>("revoke_peer", { peerId });
+}
+
+export async function setPeerEmergencyStop(stop: boolean): Promise<boolean> {
+  return invokeNative<boolean>("set_peer_emergency_stop", { stop });
+}
+

@@ -58,10 +58,10 @@ const feedColumns: DataTableColumn<ThreatIntelligenceFeed>[] = [
 ];
 
 const reputationCards = [
-  { reputation: "Malicious", tones: "border-red-900/60 bg-red-900/10 text-red-300", description: "Source-backed malicious reputation and corroborated confidence. Nothing is flagged until feeds exist." },
-  { reputation: "Suspicious", tones: "border-amber-900/60 bg-amber-900/10 text-amber-300", description: "Elevated concern from one or more intelligence sources. Requires corroboration before response." },
+  { reputation: "Malicious", tones: "border-red-200 bg-red-50 text-red-700", description: "Source-backed malicious reputation and corroborated confidence. Nothing is flagged until feeds exist." },
+  { reputation: "Suspicious", tones: "border-amber-200 bg-amber-50 text-amber-700", description: "Elevated concern from one or more intelligence sources. Requires corroboration before response." },
   { reputation: "Unknown", tones: "border-charcoal-600 bg-charcoal-800 text-ink-secondary", description: "No source evidence yet. Unknown is NOT safe and is never treated as trusted." },
-  { reputation: "Trusted", tones: "border-emerald-900/60 bg-emerald-900/10 text-emerald-300", description: "Source-verified benign reputation with proven freshness and corroboration." }
+  { reputation: "Trusted", tones: "border-emerald-200 bg-emerald-50 text-emerald-700", description: "Source-verified benign reputation with proven freshness and corroboration." }
 ] as const;
 
 const evaluationCandidates = [

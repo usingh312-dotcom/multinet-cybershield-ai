@@ -206,7 +206,7 @@ export default function TrafficAnalyticsPage() {
             ))}
           </div>
           {historyState === "error" && historyError ? (
-            <div className="mb-3 rounded-xl border border-red-900/60 bg-red-900/20 px-3 py-2 text-[11px] text-red-200">
+            <div className="mb-3 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[11px] text-red-700">
               Native command <code className="font-mono">{historyError.command}</code> failed — {historyError.reason}.
             </div>
           ) : null}

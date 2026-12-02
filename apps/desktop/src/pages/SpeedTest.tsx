@@ -8,10 +8,12 @@ import { EmptyState } from "../components/ui/feedback";
 import { IconShield, IconSpeed } from "../components/ui/icons";
 import { useNativeRuntime, useSystemStore } from "../store/systemStore";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
-import type { BackendInterface } from "../api";
+import { getBondingStatus, getLocalProxyStatus, type BackendBondingStatus, type BackendInterface, type BackendSpeedTestReport, type LocalProxyTelemetry } from "../api";
 import { formatMbps, formatMs, formatPercent, formatTimestamp } from "../lib/format";
+import { normalizeUiError } from "../lib/errorUtils";
 
-const DEFAULT_SERVER_URL = "https://127.0.0.1:9443";
+const DEFAULT_SERVER_URL = "https://speed.cloudflare.com";
+const LOCAL_SERVER_URL = "https://127.0.0.1:9443";
 const DOWNLOAD_BYTES = 8 * 1024 * 1024;
 const UPLOAD_BYTES = 4 * 1024 * 1024;
 const PING_SAMPLES = 8;
@@ -48,6 +50,54 @@ function stageKey(stage: string | undefined): string {
   }
 }
 
+function isVirtualOrLoopback(iface: BackendInterface): boolean {
+  const desc = (iface.description || "").toLowerCase();
+  const name = (iface.name || "").toLowerCase();
+  const kind = (iface.kind || "").toLowerCase();
+  return (
+    desc.includes("virtual") ||
+    desc.includes("wintun") ||
+    desc.includes("tap") ||
+    desc.includes("vpn") ||
+    desc.includes("loopback") ||
+    desc.includes("wi-fi direct") ||
+    desc.includes("hyper-v") ||
+    desc.includes("speedify") ||
+    name.includes("loopback") ||
+    name.includes("wi-fi direct") ||
+    kind === "tunnel" ||
+    !iface.isPhysical
+  );
+}
+
+function getBaseAdapterCategory(iface: BackendInterface): { label: string; rank: number } {
+  const desc = (iface.description || "").toLowerCase();
+  const name = (iface.name || "").toLowerCase();
+  const kind = (iface.kind || "").toLowerCase();
+
+  if (
+    desc.includes("rndis") ||
+    desc.includes("ndis") ||
+    desc.includes("ncm") ||
+    desc.includes("tether") ||
+    desc.includes("usb") ||
+    name.includes("usb")
+  ) {
+    return { label: "Mobile USB", rank: 2 };
+  }
+  if (kind === "wifi" || desc.includes("wireless") || desc.includes("wi-fi") || desc.includes("802.11") || name.includes("wi-fi")) {
+    return { label: "Wi-Fi", rank: 1 };
+  }
+  if (desc.includes("bluetooth") || name.includes("bluetooth")) {
+    return { label: "Bluetooth", rank: 4 };
+  }
+  return { label: "Ethernet", rank: 3 };
+}
+
+function getValidIpv4(iface: BackendInterface): string | null {
+  return iface.ipv4Addresses.find((ip) => !ip.startsWith("127.") && !ip.startsWith("169.254.")) ?? null;
+}
+
 export default function SpeedTestPage() {
   const { foundation, database, error, loading } = useSystemStore();
   const { isTauri: nativeRuntime, previewMessage } = useNativeRuntime();
@@ -67,20 +117,74 @@ export default function SpeedTestPage() {
   } = useDiagnosticsStore();
 
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
-  const [selectedInterfaceId, setSelectedInterfaceId] = useState<string>("");
+  const [selectedInterfaceId, setSelectedInterfaceId] = useState<string>("multi-wan");
+  const [bondingStatus, setBondingStatus] = useState<BackendBondingStatus | null>(null);
+  const [localProxyStatus, setLocalProxyStatus] = useState<LocalProxyTelemetry | null>(null);
+  const [showAllAdapters, setShowAllAdapters] = useState(false);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
     void refreshInterfaces();
     void refreshSpeedHistory();
+    if (nativeRuntime) {
+      void getBondingStatus().then(setBondingStatus).catch(() => {});
+      void getLocalProxyStatus().then(setLocalProxyStatus).catch(() => {});
+    }
     return () => {
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
     };
-  }, [refreshInterfaces, refreshSpeedHistory]);
+  }, [refreshInterfaces, refreshSpeedHistory, nativeRuntime]);
+
+  const isBondingOperational = bondingStatus?.state === "CONNECTED";
+
+  const { activePhysicalAdapters, otherAdapters } = useMemo(() => {
+    const activeRaw: Array<{ iface: BackendInterface; baseLabel: string; rank: number }> = [];
+    const others: Array<{ iface: BackendInterface; label: string }> = [];
+
+    interfaces.forEach((iface) => {
+      if (!isVirtualOrLoopback(iface) && iface.isUp && getValidIpv4(iface) !== null) {
+        const cat = getBaseAdapterCategory(iface);
+        activeRaw.push({ iface, baseLabel: cat.label, rank: cat.rank });
+      } else {
+        const statusTag = iface.isUp ? "" : " (Disconnected)";
+        others.push({ iface, label: `${iface.name}${statusTag}` });
+      }
+    });
+
+    activeRaw.sort((a, b) => a.rank - b.rank || a.iface.name.localeCompare(b.iface.name));
+
+    const labelCounts = new Map<string, number>();
+    for (const item of activeRaw) {
+      labelCounts.set(item.baseLabel, (labelCounts.get(item.baseLabel) ?? 0) + 1);
+    }
+
+    const active = activeRaw.map((item) => ({
+      iface: item.iface,
+      label: (labelCounts.get(item.baseLabel) ?? 0) > 1 ? `${item.baseLabel} (${item.iface.name})` : item.baseLabel,
+    }));
+
+    return { activePhysicalAdapters: active, otherAdapters: others };
+  }, [interfaces]);
+
+  const activePhysicalCount = activePhysicalAdapters.length;
+
+  const combinedLabel = useMemo(() => {
+    if (activePhysicalAdapters.length >= 2) {
+      return `Combined (${activePhysicalAdapters.map((a) => a.label).join(" + ")})`;
+    }
+    if (isBondingOperational) {
+      return `Combined (Tunnel — ${bondingStatus?.activePathsCount || 2} Links)`;
+    }
+    if (localProxyStatus?.isRunning && (localProxyStatus.healthyPathsCount ?? 0) >= 2) {
+      return `Combined (${localProxyStatus.healthyPathsCount} Active Links)`;
+    }
+    return "Combined Multi-WAN (Needs 2+ networks)";
+  }, [activePhysicalAdapters, isBondingOperational, bondingStatus, localProxyStatus]);
 
   // Poll the running test until it reaches a terminal state.
   useEffect(() => {
-    if (!speedRunId || !speedStatus || speedStatus.state !== "running") return;
+    if (!speedRunId) return;
+    if (speedStatus && speedStatus.state !== "running") return;
     if (timerRef.current !== null) window.clearInterval(timerRef.current);
     timerRef.current = window.setInterval(() => {
       void pollSpeedTest(speedRunId);
@@ -89,7 +193,7 @@ export default function SpeedTestPage() {
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
       timerRef.current = null;
     };
-  }, [speedRunId, speedStatus, pollSpeedTest]);
+  }, [speedRunId, speedStatus?.state, pollSpeedTest]);
 
   const selectedInterface = useMemo<BackendInterface | null>(
     () => interfaces.find((iface) => iface.id === selectedInterfaceId) ?? null,
@@ -98,11 +202,37 @@ export default function SpeedTestPage() {
 
   // The socket is bound to the local address of the chosen adapter so the
   // operating system routes the measurement through it.
-  const selectedLocalIp = selectedInterface?.ipv4Addresses[0] ?? null;
+  const isMultiWan = selectedInterfaceId === "multi-wan";
+  const selectedLocalIp = isMultiWan
+    ? null
+    : selectedInterface
+      ? getValidIpv4(selectedInterface) ?? selectedInterface.ipv4Addresses[0] ?? null
+      : null;
 
-  const report = speedStatus?.report ?? null;
+  // Filter speedHistory based on selected interface and exclude loopback results for physical/multi-wan tests
+  const interfaceHistory = useMemo(() => {
+    return speedHistory.filter((entry) => {
+      // Exclude loopback results when testing real interfaces or multi-wan
+      const isLoopbackEntry = entry.serverUrl.includes("127.0.0.1") || entry.serverUrl.includes("localhost");
+      if (serverUrl.includes("speed.cloudflare.com") && isLoopbackEntry) {
+        return false;
+      }
+      if (selectedInterfaceId === "multi-wan") {
+        return entry.serverName?.toLowerCase().includes("multi-wan") || entry.interfaceId === null || entry.interfaceId === "multi-wan" || entry.interfaceId === "*";
+      }
+      if (selectedInterfaceId === "") {
+        return true;
+      }
+      return entry.interfaceId === selectedInterfaceId || entry.interfaceLocalIp === selectedLocalIp;
+    });
+  }, [speedHistory, selectedInterfaceId, selectedLocalIp, serverUrl]);
+
+  const latestHistory = interfaceHistory.length > 0 ? interfaceHistory[0] : (selectedInterfaceId === "" && speedHistory.length > 0 ? speedHistory[0] : null);
+  const activeReport = speedStatus?.report ?? null;
   const running = speedStatus?.state === "running";
   const progress = speedStatus?.progress ?? null;
+  // If running, do not retain previous report; if completed/idle with activeReport, use that; otherwise fallback to latestHistory
+  const currentReport = running ? null : (activeReport ?? latestHistory);
 
   const stageStates = useMemo(() => {
     const current = stageKey(progress?.stage);
@@ -146,7 +276,8 @@ export default function SpeedTestPage() {
   }));
 
   const start = async () => {
-    await runSpeedTest({
+    const isLoopback = serverUrl.includes("127.0.0.1") || serverUrl.includes("localhost");
+    const id = await runSpeedTest({
       serverUrl: serverUrl.trim(),
       interfaceId: selectedInterfaceId || null,
       interfaceLocalIp: selectedLocalIp,
@@ -154,8 +285,11 @@ export default function SpeedTestPage() {
       uploadBytes: UPLOAD_BYTES,
       pingSamples: PING_SAMPLES,
       timeoutSecs: TIMEOUT_SECS,
-      allowSelfSignedLoopback: true
+      allowSelfSignedLoopback: isLoopback
     });
+    if (id) {
+      void pollSpeedTest(id);
+    }
   };
 
   return (
@@ -166,197 +300,87 @@ export default function SpeedTestPage() {
           subtitle="Measure connection performance and network quality."
           actions={<StatusIndicator variation={readinessVariation} label={headerLabel} />}
         />
-        <div className="mt-3">
+        <div className="mt-2">
           <IntegrationNotice>
             {!nativeRuntime ? (
               <>{previewMessage}</>
             ) : error ? (
-              <>Backend bridge unavailable — {error}. The speed test never fabricates results or runs client-side.</>
+              <>Backend bridge unavailable — {error}.</>
             ) : speedError ? (
               <>
-                Native command <code className="font-mono">{speedError.command}</code> failed — {speedError.reason}.{" "}
-                No result value is shown in place of a failed measurement.
+                Native command <code className="font-mono">{speedError.command}</code> failed — {speedError.reason}.
               </>
             ) : (
               <>
-                Measurements are produced by the Rust <code className="font-mono">speed-test</code> engine:{" "}
-                <code className="font-mono">start_speed_test</code> binds the socket to the selected adapter,
-                transfers real bytes against the configured HTTPS server and returns the verified report. A
-                failed or unreachable server is reported as a failure — no result is invented.
+                Live measurement engine — real-world socket tests bound to chosen interfaces.
               </>
             )}
           </IntegrationNotice>
         </div>
       </section>
 
-      <section className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
-        <div>
-          <SectionHeader title="Speed test" description="Live gauge driven by the backend report." />
-          <div className="flex min-h-[340px] items-center justify-center rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel p-6">
-            <div className="flex flex-col items-center gap-5">
-              <Speedometer
-                valueMbps={report ? report.downloadMbps : null}
-                caption="Connection speed"
-                pending={!report}
-                pendingReason={
-                  running
-                    ? "A measurement is running — the gauge fills when the report completes."
-                    : "No completed measurement yet. No numbers are animated or faked."
-                }
-              />
-              <div className="grid w-full max-w-2xl grid-cols-2 gap-3 sm:grid-cols-4">
-                <SpeedTestResultCard label="Download" value={report ? report.downloadMbps.toFixed(2) : "—"} sub="Mbps" />
-                <SpeedTestResultCard label="Upload" value={report ? report.uploadMbps.toFixed(2) : "—"} sub="Mbps" />
-                <SpeedTestResultCard label="Latency" value={report ? report.pingMs.toFixed(2) : "—"} sub="ms" />
-                <SpeedTestResultCard label="Jitter" value={report ? report.jitterMs.toFixed(2) : "—"} sub="ms" />
-              </div>
-            </div>
-          </div>
-        </div>
+      {/* Hero Speedometer & Primary Controls Card */}
+      <section className="rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel p-5">
+        <div className="flex flex-col items-center gap-4">
+          <Speedometer
+            valueMbps={
+              running && progress?.currentMbps !== null && progress?.currentMbps !== undefined && progress.currentMbps > 0
+                ? Number(progress.currentMbps.toFixed(2))
+                : currentReport
+                  ? Number(currentReport.downloadMbps.toFixed(2))
+                  : null
+            }
+            caption={running ? `Running: ${progress?.stage ?? "testing"}` : "Connection speed"}
+            pending={!running && !currentReport}
+            pendingReason={
+              running
+                ? "A measurement is running — the gauge fills when the report completes."
+                : "No completed measurement yet. Click Start Test to begin."
+            }
+          />
 
-        <div className="flex flex-col gap-4">
-          <div>
-            <SectionHeader title="Test configuration" description="Bound to the live interface inventory." />
-            <div className="rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel p-4">
-              <div className="space-y-3">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-ink-secondary" htmlFor="speed-server-url">
-                    Test server
-                  </label>
-                  <input
-                    id="speed-server-url"
-                    type="text"
-                    value={serverUrl}
-                    onChange={(e) => setServerUrl(e.target.value)}
-                    disabled={!nativeRuntime || running}
-                    className="h-8 w-full rounded-lg border border-charcoal-600 bg-field px-2.5 text-xs text-ink-primary disabled:cursor-not-allowed disabled:text-ink-muted"
-                  />
-                  <p className="mt-1 text-[10px] leading-4 text-ink-muted">
-                    HTTPS only. A self-signed certificate is accepted for loopback servers only.
-                  </p>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-ink-secondary" htmlFor="speed-interface">
-                    Network interface
-                  </label>
-                  <select
-                    id="speed-interface"
-                    value={selectedInterfaceId}
-                    onChange={(e) => setSelectedInterfaceId(e.target.value)}
-                    disabled={!nativeRuntime || running}
-                    className="h-8 w-full appearance-none rounded-lg border border-charcoal-600 bg-field px-2.5 text-xs text-ink-primary disabled:cursor-not-allowed disabled:text-ink-muted"
-                  >
-                    <option value="">Automatic (system default route)</option>
-                    {interfaces.map((iface) => (
-                      <option key={iface.id} value={iface.id}>
-                        {iface.name} — {iface.description}
+          {/* 5-Metric Row directly below Speedometer: Download, Upload, Latency, Jitter, Packet Loss */}
+          <div className="grid w-full max-w-3xl grid-cols-2 gap-2.5 sm:grid-cols-5">
+            <SpeedTestResultCard label="Download" value={currentReport ? currentReport.downloadMbps.toFixed(2) : "—"} sub="Mbps" />
+            <SpeedTestResultCard label="Upload" value={currentReport ? currentReport.uploadMbps.toFixed(2) : "—"} sub="Mbps" />
+            <SpeedTestResultCard label="Latency" value={currentReport ? currentReport.pingMs.toFixed(2) : "—"} sub="ms" />
+            <SpeedTestResultCard label="Jitter" value={currentReport ? currentReport.jitterMs.toFixed(2) : "—"} sub="ms" />
+            <SpeedTestResultCard label="Packet Loss" value={currentReport ? currentReport.lossPct.toFixed(2) : "—"} sub="%" />
+          </div>
+
+          {/* Primary Action Controls Row */}
+          <div className="mt-1 flex w-full max-w-3xl flex-wrap items-center justify-between gap-3 border-t border-charcoal-700/60 pt-3">
+            <div className="flex flex-1 min-w-[240px] items-center gap-2">
+              <label htmlFor="speed-interface" className="whitespace-nowrap text-xs font-medium text-ink-secondary">
+                Connection:
+              </label>
+              <select
+                id="speed-interface"
+                value={selectedInterfaceId}
+                onChange={(e) => setSelectedInterfaceId(e.target.value)}
+                disabled={!nativeRuntime || running}
+                className="h-8 flex-1 rounded-lg border border-slate-600 bg-field px-2.5 text-xs text-ink-primary focus:border-accent-cyan focus:outline-none focus:ring-1 focus:ring-accent-cyan/50 disabled:cursor-not-allowed disabled:border-charcoal-600/60 disabled:text-ink-muted"
+              >
+                <option value="multi-wan">{combinedLabel}</option>
+                {activePhysicalAdapters.map((item) => (
+                  <option key={item.iface.id} value={item.iface.id}>
+                    {item.label}
+                  </option>
+                ))}
+                <option value="">Auto (Default Network)</option>
+                {showAllAdapters && otherAdapters.length > 0 && (
+                  <optgroup label="Virtual & Disconnected">
+                    {otherAdapters.map((item) => (
+                      <option key={item.iface.id} value={item.iface.id}>
+                        {item.label}
                       </option>
                     ))}
-                  </select>
-                  <p className="mt-1 text-[10px] leading-4 text-ink-muted">
-                    {selectedInterface
-                      ? `The socket binds to ${selectedLocalIp ?? "the adapter's primary address"}.`
-                      : "No adapter selected — the operating system picks the default route."}
-                  </p>
-                </div>
-                <KeyValue label="Download payload" value={`${(DOWNLOAD_BYTES / 1024 / 1024).toFixed(0)} MiB`} />
-                <KeyValue label="Upload payload" value={`${(UPLOAD_BYTES / 1024 / 1024).toFixed(0)} MiB`} />
-                <KeyValue label="Ping samples" value={String(PING_SAMPLES)} />
-                <KeyValue label="Timeout" value={`${TIMEOUT_SECS}s`} />
-              </div>
+                  </optgroup>
+                )}
+              </select>
             </div>
-          </div>
-          <div>
-            <SectionHeader title="Test stages" description="Live stage reported by the backend." />
-            <div className="rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel p-4">
-              <ol className="space-y-3">
-                {stageOrder.map((s, i) => (
-                  <li key={s.id}>
-                    <SpeedTestStage index={i + 1} title={s.title} description={s.description} state={stageStates[i]} />
-                  </li>
-                ))}
-              </ol>
-              {progress?.detail && (
-                <div className="mt-3 text-[11px] text-ink-secondary">{progress.detail}</div>
-              )}
-              <div className="mt-3 flex items-center gap-2 text-[10px] text-ink-muted">
-                <span className="text-amber-300/90"><IconShield size={12} /></span>
-                {running
-                  ? "A measurement is in progress — the stage indicator reflects the live backend progress."
-                  : "Stage list reflects the last backend stage only. No test is indicated as running."}
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
 
-      <section>
-        <SectionHeader title="Results summary" description="Every value comes from the verified backend report." />
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-          <SpeedTestResultCard label="Download speed" value={report ? report.downloadMbps.toFixed(2) : "Not"} sub={report ? "Mbps" : "measured (Mbps)"} />
-          <SpeedTestResultCard label="Upload speed" value={report ? report.uploadMbps.toFixed(2) : "Not"} sub={report ? "Mbps" : "measured (Mbps)"} />
-          <SpeedTestResultCard label="Ping" value={report ? report.pingMs.toFixed(2) : "Not"} sub={report ? "ms" : "measured (ms)"} />
-          <SpeedTestResultCard label="Jitter" value={report ? report.jitterMs.toFixed(2) : "Not"} sub={report ? "ms" : "measured (ms)"} />
-          <SpeedTestResultCard label="Packet loss" value={report ? report.lossPct.toFixed(2) : "Not"} sub={report ? "%" : "measured (%)"} />
-        </div>
-        {report && (
-          <div className="mt-3 rounded-xl2 border border-charcoal-600 bg-elevated p-3 shadow-panel">
-            <div className="grid gap-2 text-[11px] text-ink-secondary sm:grid-cols-2 lg:grid-cols-4">
-              <span>Server: {report.serverName}</span>
-              <span>Observed client: {report.serverObservedClientIp}</span>
-              <span>Bound address: {report.interfaceLocalIp ?? "system default"}</span>
-              <span>Duration: {report.durationMs} ms</span>
-              <span>Started: {formatTimestamp(report.startedAt)}</span>
-              <span>Completed: {formatTimestamp(report.completedAt)}</span>
-              <span>Bytes: {(report.downloadBytes / 1024 / 1024).toFixed(2)} MiB down / {(report.uploadBytes / 1024 / 1024).toFixed(2)} MiB up</span>
-              <span>Probes: {report.pingReceived}/{report.pingSamples} received</span>
-            </div>
-          </div>
-        )}
-        {speedStatus?.state === "failed" && speedStatus.error && (
-          <div className="mt-3 rounded-xl border border-red-900/60 bg-red-900/20 px-3 py-2 text-[11px] text-red-200">
-            The backend reported a failed measurement: {speedStatus.error}
-          </div>
-        )}
-      </section>
-
-      <section className="grid gap-4 xl:grid-cols-2">
-        <div>
-          <SectionHeader title="Test history" description="Verified records written by the backend." />
-          <div className="rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel">
-            <InterfaceUsageTable
-              headers={["Date", "Interface", "Download", "Upload", "Ping", "Test status"]}
-              rows={historyRows}
-              emptyState={
-                <EmptyState
-                  icon={<IconSpeed size={18} />}
-                  title="No speed tests recorded"
-                  description="History is written locally per successful verified run. Completed runs never appear before the engine exists."
-                />
-              }
-            />
-          </div>
-        </div>
-        <div>
-          <SectionHeader title="Speed test controls" description="Drives the real Rust measurement engine." />
-          <div className="rounded-xl2 border border-charcoal-600 bg-elevated p-4 shadow-panel">
-            <KeyValue
-              label="Engine status"
-              value={
-                <Badge tone={speedStatus ? (speedStatus.state === "completed" ? "ok" : speedStatus.state === "failed" ? "danger" : "warn") : "neutral"}>
-                  {speedStatus ? speedStatus.state : "idle"}
-                </Badge>
-              }
-            />
-            <KeyValue
-              label="Dataset provenance"
-              value={
-                <Badge tone={speedHistory.length > 0 ? "ok" : "neutral"}>
-                  {speedHistory.length > 0 ? `${speedHistory.length} recorded runs` : "no local history yet"}
-                </Badge>
-              }
-            />
-            <div className="mt-4 flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2">
               <Button
                 variant="primary"
                 onClick={() => void start()}
@@ -371,28 +395,124 @@ export default function SpeedTestPage() {
               >
                 Start Test
               </Button>
-              <Button
-                onClick={() => void cancelCurrentSpeedTest()}
-                disabled={!nativeRuntime || !running}
-                disabledReason={running ? "Cancelling the running measurement." : "Nothing is running to cancel."}
-              >
-                Cancel Test
-              </Button>
-              <Button
-                onClick={() => void refreshSpeedHistory()}
-                disabled={!nativeRuntime || speedHistoryState === "loading"}
-                disabledReason="Reloading the recorded run history."
-              >
-                View History
-              </Button>
-              <span className="text-[11px] leading-4 text-ink-muted">
-                {running
-                  ? "The backend is transferring real bytes against the configured server."
-                  : "Execution is never simulated. A start requires a reachable HTTPS test server."}
-              </span>
+              {running && (
+                <Button
+                  onClick={() => void cancelCurrentSpeedTest()}
+                  disabled={!nativeRuntime || !running}
+                  disabledReason={running ? "Cancelling the running measurement." : "Nothing is running to cancel."}
+                >
+                  Cancel Test
+                </Button>
+              )}
             </div>
           </div>
+          {isMultiWan && activePhysicalCount < 2 && !running && (
+            <div className="mt-2.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-300">
+              Connect a 2nd network (e.g. Wi-Fi + Mobile USB) to test combined speed. Currently {activePhysicalCount} active.
+            </div>
+          )}
         </div>
+
+        {speedStatus?.state === "failed" && speedStatus.error && (() => {
+          const norm = normalizeUiError(speedStatus.error, "speed-test");
+          return (
+            <div className="mt-3 rounded-xl border border-status-danger/40 bg-status-danger/10 px-4 py-3 text-xs text-status-danger">
+              <div className="font-semibold">{norm.title}: {norm.message}</div>
+              <div className="mt-1 text-[11px] text-ink-secondary">Tip: {norm.recoveryGuidance}</div>
+            </div>
+          );
+        })()}
+      </section>
+
+      {/* Test History */}
+      <section>
+        <SectionHeader title="Test history" description="Recent verified speed test records." />
+        <div className="rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel">
+          <InterfaceUsageTable
+            headers={["Date", "Interface", "Download", "Upload", "Ping", "Status"]}
+            rows={historyRows}
+            emptyState={
+              <EmptyState
+                icon={<IconSpeed size={18} />}
+                title="No speed tests recorded"
+                description="Completed speed tests will appear here."
+              />
+            }
+          />
+        </div>
+      </section>
+
+      {/* Collapsible Advanced Settings & Detailed Stages */}
+      <section>
+        <details className="group rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel">
+          <summary className="flex cursor-pointer items-center justify-between p-4 text-xs font-medium text-ink-secondary hover:text-ink-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent-cyan/50">
+            <span>Advanced Settings & Engine Diagnostics</span>
+            <span className="text-[11px] text-ink-muted transition-transform group-open:rotate-180">▼</span>
+          </summary>
+          <div className="grid gap-4 border-t border-charcoal-700/60 p-4 xl:grid-cols-2">
+            <div>
+              <div className="text-xs font-semibold text-ink-primary mb-2">Test Configuration</div>
+              <div className="space-y-3">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-ink-secondary" htmlFor="speed-server-url">
+                    Test server URL
+                  </label>
+                  <input
+                    id="speed-server-url"
+                    type="text"
+                    value={serverUrl}
+                    onChange={(e) => setServerUrl(e.target.value)}
+                    disabled={!nativeRuntime || running}
+                    className="h-8 w-full rounded-lg border border-charcoal-600 bg-field px-2.5 text-xs text-ink-primary disabled:cursor-not-allowed disabled:text-ink-muted"
+                  />
+                  <p className="mt-1 text-[10px] text-ink-muted">
+                    HTTPS only. Self-signed certificates are accepted for loopback.
+                  </p>
+                </div>
+                <KeyValue label="Download payload" value={`${(DOWNLOAD_BYTES / 1024 / 1024).toFixed(0)} MiB`} />
+                <KeyValue label="Upload payload" value={`${(UPLOAD_BYTES / 1024 / 1024).toFixed(0)} MiB`} />
+                <KeyValue label="Ping samples" value={String(PING_SAMPLES)} />
+                <KeyValue label="Timeout" value={`${TIMEOUT_SECS}s`} />
+                <label className="flex items-center gap-2 pt-1 text-xs text-ink-secondary cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={showAllAdapters}
+                    onChange={(e) => setShowAllAdapters(e.target.checked)}
+                    disabled={!nativeRuntime || running}
+                    className="rounded border-charcoal-600 bg-field text-accent-cyan focus:ring-accent-cyan/50"
+                  />
+                  <span>Show virtual &amp; disconnected adapters</span>
+                </label>
+                {currentReport && (
+                  <div className="mt-3 rounded-lg border border-charcoal-700/60 bg-surface/50 p-2.5 text-[11px] text-ink-secondary space-y-1">
+                    <div>Server: {currentReport.serverName || currentReport.serverUrl}</div>
+                    {"serverObservedClientIp" in currentReport && (
+                      <div>Observed IP: {(currentReport as BackendSpeedTestReport).serverObservedClientIp}</div>
+                    )}
+                    <div>Bound adapter: {currentReport.interfaceLocalIp ?? "default route"}</div>
+                    <div>Duration: {currentReport.durationMs} ms</div>
+                    <div>Started: {formatTimestamp(currentReport.startedAt)}</div>
+                    <div>Completed: {formatTimestamp(currentReport.completedAt)}</div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-semibold text-ink-primary mb-2">Pipeline Stages</div>
+              <ol className="space-y-2.5">
+                {stageOrder.map((s, i) => (
+                  <li key={s.id}>
+                    <SpeedTestStage index={i + 1} title={s.title} description={s.description} state={stageStates[i]} />
+                  </li>
+                ))}
+              </ol>
+              {progress?.detail && (
+                <div className="mt-3 text-[11px] text-ink-secondary">{progress.detail}</div>
+              )}
+            </div>
+          </div>
+        </details>
       </section>
     </PageContainer>
   );

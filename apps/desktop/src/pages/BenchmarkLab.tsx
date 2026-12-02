@@ -194,15 +194,15 @@ export default function BenchmarkLabPage() {
                 <tbody className="divide-y divide-charcoal-600/60 font-sans">
                   {illustrativeScenarios.map((sc) => (
                     <tr key={sc.id} className="hover:bg-charcoal-700/30">
-                      <td className="p-3 font-medium text-white">{sc.name}</td>
+                      <td className="p-3 font-medium text-ink-primary">{sc.name}</td>
                       <td className="p-3">
-                        <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold tracking-wider bg-sky-950/60 border border-sky-600/40 text-sky-400">
+                        <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold tracking-wider bg-sky-50 border border-sky-200 text-sky-700">
                           {sc.tier}
                         </span>
                       </td>
                       <td className="p-3">
                         {sc.status === "PASS" ? (
-                          <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-green-950/60 border border-green-600/40 text-green-400">
+                          <span className="inline-block px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 border border-emerald-200 text-emerald-700">
                             PASS
                           </span>
                         ) : (

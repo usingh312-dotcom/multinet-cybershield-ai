@@ -5,35 +5,36 @@ export default {
     extend: {
       colors: {
         charcoal: {
-          950: "#070B12", 900: "#090E17", 850: "#0B121E", 800: "#0C1421",
-          750: "#101B2D", 700: "#121C2D", 650: "#132035", 600: "#19273C"
+          950: "#F3F6FC", 900: "#F8FAFD", 850: "#F1F5FB", 800: "#EFF4FA",
+          750: "#E6EEF8", 700: "#E2E8F0", 650: "#E9EFF8", 600: "#DCE5F2"
         },
-        accent: { blue: "#2563EB", indigo: "#A855F7", cyan: "#00E5FF", neon: "#00FF87" },
-        surface: "#0F1929",
-        elevated: "#0F1929",
+        accent: { blue: "#2563EB", indigo: "#7C3AED", cyan: "#0284C7", neon: "#059669" },
+        surface: "#FFFFFF",
+        elevated: "#FFFFFF",
         status: {
           ok: "#10B981",
-          warn: "#F59E0B",
-          danger: "#EF4444",
+          warn: "#D97706",
+          danger: "#DC2626",
           idle: "#64748B"
         },
-        field: "#0A1322",
+        field: "#F8FAFC",
         ink: {
-          primary: "#F0F4F8",
-          secondary: "#94A3B8",
+          primary: "#0F172A",
+          secondary: "#475569",
           muted: "#64748B"
         }
       },
       borderColor: (theme) => ({
         ...theme("colors"),
-        DEFAULT: "#19273C"
+        DEFAULT: "#DCE5F2"
       }),
       boxShadow: {
-        panel: "0 4px 20px rgba(0, 0, 0, 0.45)",
-        pop: "0 2px 8px rgba(0, 0, 0, 0.4), 0 8px 30px rgba(0, 0, 0, 0.55)",
-        ringAccent: "0 0 0 1px rgba(0, 229, 255, 0.35)",
-        glow: "0 0 25px rgba(0, 229, 255, 0.15)",
-        glowGreen: "0 0 25px rgba(0, 255, 135, 0.15)"
+        panel: "0 4px 20px rgba(15, 23, 42, 0.05), 0 1px 3px rgba(15, 23, 42, 0.04)",
+        pop: "0 8px 28px rgba(15, 23, 42, 0.08), 0 2px 6px rgba(15, 23, 42, 0.04)",
+        ringAccent: "0 0 0 1px rgba(37, 99, 235, 0.25)",
+        glow: "0 6px 20px rgba(37, 99, 235, 0.18)",
+        glowGreen: "0 6px 20px rgba(16, 185, 129, 0.16)",
+        glowIndigo: "0 6px 20px rgba(124, 58, 237, 0.16)"
       },
       borderRadius: {
         xl2: "0.75rem",

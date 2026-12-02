@@ -24,10 +24,10 @@ export function IconButton({ icon, label, onClick, active = false, className }: 
       title={label}
       aria-label={label}
       className={cn(
-        "inline-flex h-8 w-8 items-center justify-center rounded-lg border text-ink-secondary transition",
+        "inline-flex h-8 w-8 items-center justify-center rounded-full border text-slate-500 transition",
         active
-          ? "border-cyan-400/40 bg-cyan-400/12 text-accent-cyan shadow-glow"
-          : "border-charcoal-600 bg-charcoal-800 hover:border-cyan-400/30 hover:bg-charcoal-750 hover:text-accent-cyan"
+          ? "border-blue-300 bg-blue-50 text-blue-600 shadow-sm"
+          : "border-slate-200 bg-white hover:border-blue-300 hover:bg-slate-50 hover:text-blue-600"
       )}
     >
       {icon}
@@ -51,7 +51,7 @@ export function SearchInput({ value, onChange, placeholder = "Search the workspa
         onChange={(e) => onChange?.(e.target.value)}
         placeholder={placeholder}
         aria-label="Global search"
-          className="h-full w-full rounded-lg border border-charcoal-600 bg-field pl-8 pr-3 text-xs text-ink-primary placeholder:text-ink-muted focus:border-cyan-400/50"
+          className="h-full w-full rounded-full border border-slate-200 bg-white pl-8 pr-3 text-xs text-slate-800 shadow-sm placeholder:text-slate-400 focus:border-blue-400"
       />
       <svg
         viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth={1.8}

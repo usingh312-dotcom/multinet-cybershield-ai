@@ -52,10 +52,13 @@ const FLOOR_GUARD_EXPLORE_EVERY_N: u64 = 10;
 pub enum ProxySchedulingPolicy {
     /// Adaptive completion-time / throughput-weighted dispatch using measured path goodput and active load.
     #[default]
+    #[serde(alias = "Adaptive")]
     Adaptive,
     /// Legacy unweighted 1:1 round-robin (retained only for baseline A/B benchmark comparison).
+    #[serde(alias = "RoundRobin")]
     RoundRobin,
     /// Deficit round-robin / lagging-path equal-share balancing (for shared-NAT or equal-share uplinks).
+    #[serde(alias = "BalancedEqualShare")]
     BalancedEqualShare,
 }
 
@@ -203,6 +206,12 @@ pub struct LocalProxyTelemetry {
     pub recent_flow_spans: Vec<FlowExecutionSpan>,
     #[serde(default)]
     pub per_path_measured_bps: HashMap<String, f64>,
+    /// Total flows forced to the best single link by the Adaptive Floor Guard.
+    #[serde(default)]
+    pub floor_guard_forced_total: u64,
+    /// Total exploration flows dispatched to the non-best healthy path while the Floor Guard was active.
+    #[serde(default)]
+    pub floor_guard_explore_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -213,6 +222,28 @@ struct PathThroughputState {
     sample_count: u64,
     last_sample_at: Option<Instant>,
     cold_start_dispatched: u64,
+}
+
+impl PathThroughputState {
+    /// Computes `peak_single_bps` exponentially decayed toward `target_bps` using
+    /// `PEAK_DECAY_HALF_LIFE_SECS`, returning `decayed.max(target_bps)`.
+    fn decayed_peak_toward(&self, target_bps: f64) -> f64 {
+        let decayed = match self.peak_updated_at {
+            Some(prev_ts) => {
+                let decay =
+                    0.5_f64.powf(prev_ts.elapsed().as_secs_f64() / PEAK_DECAY_HALF_LIFE_SECS);
+                self.peak_single_bps * decay + target_bps * (1.0 - decay)
+            }
+            None => target_bps,
+        };
+        decayed.max(target_bps)
+    }
+
+    /// Updates `peak_single_bps` and `peak_updated_at` using the shared decay-then-max helper.
+    fn update_decayed_peak(&mut self, new_ewma: f64, now: Instant) {
+        self.peak_single_bps = self.decayed_peak_toward(new_ewma);
+        self.peak_updated_at = Some(now);
+    }
 }
 
 /// Per-path fairness state for `BalancedEqualShare` deficit round-robin dispatch.
@@ -273,6 +304,10 @@ struct ProxyState {
     /// Deterministic counter of consecutive dispatches while the Adaptive Floor Guard is active.
     /// Used to send 1 in `FLOOR_GUARD_EXPLORE_EVERY_N` flows to the non-best healthy path.
     floor_guard_forced_count: u64,
+    /// Cumulative read-only telemetry: flows forced onto the best single link by the Floor Guard.
+    floor_guard_forced_total: u64,
+    /// Cumulative read-only telemetry: exploration flows sent to the other healthy path by the Floor Guard.
+    floor_guard_explore_total: u64,
     scheduling_policy: ProxySchedulingPolicy,
     recent_flow_diagnostics: Vec<FlowDiagnosticRecord>,
     completed_flow_spans: Vec<FlowExecutionSpan>,
@@ -304,6 +339,8 @@ impl ProxyState {
             path_last_error: HashMap::new(),
             scheduler_round_robin_index: 0,
             floor_guard_forced_count: 0,
+            floor_guard_forced_total: 0,
+            floor_guard_explore_total: 0,
             scheduling_policy: ProxySchedulingPolicy::Adaptive,
             recent_flow_diagnostics: Vec::new(),
             completed_flow_spans: Vec::new(),
@@ -454,15 +491,7 @@ impl ProxyState {
         };
         entry.ewma_bps = Some(new_ewma);
         let now = Instant::now();
-        let decayed_peak = match entry.peak_updated_at {
-            Some(prev_ts) => {
-                let decay = 0.5_f64.powf(prev_ts.elapsed().as_secs_f64() / PEAK_DECAY_HALF_LIFE_SECS);
-                entry.peak_single_bps * decay + new_ewma * (1.0 - decay)
-            }
-            None => new_ewma,
-        };
-        entry.peak_single_bps = decayed_peak.max(new_ewma);
-        entry.peak_updated_at = Some(now);
+        entry.update_decayed_peak(new_ewma, now);
         entry.sample_count = entry.sample_count.saturating_add(1);
         entry.last_sample_at = Some(now);
 
@@ -694,15 +723,7 @@ impl ProxyState {
                             all_fresh = false;
                             break;
                         }
-                        let decayed_peak = match tp.peak_updated_at {
-                            Some(ts) => {
-                                let decay =
-                                    0.5_f64.powf(ts.elapsed().as_secs_f64() / PEAK_DECAY_HALF_LIFE_SECS);
-                                tp.peak_single_bps * decay + ewma * (1.0 - decay)
-                            }
-                            None => ewma,
-                        };
-                        let single_peak = decayed_peak.max(ewma);
+                        let single_peak = tp.decayed_peak_toward(ewma);
                         predicted_combined_bps += ewma;
                         if single_peak > best_single_bps {
                             best_single_bps = single_peak;
@@ -731,9 +752,12 @@ impl ProxyState {
                         .is_multiple_of(FLOOR_GUARD_EXPLORE_EVERY_N)
                     {
                         if let Some(explore) = other_path {
+                            self.floor_guard_explore_total =
+                                self.floor_guard_explore_total.saturating_add(1);
                             return (explore.clone(), Some(best_path.clone()));
                         }
                     }
+                    self.floor_guard_forced_total = self.floor_guard_forced_total.saturating_add(1);
                     return (best_path.clone(), other_path.cloned());
                 }
             } else {
@@ -997,9 +1021,29 @@ impl LocalProxyServer {
         }
     }
 
-    /// Configures the Mode A scheduling policy (`Adaptive` default or `RoundRobin` baseline).
+    /// Configures the Mode A scheduling policy (`Adaptive`, `RoundRobin`, or `BalancedEqualShare`).
+    /// Clears per-path deficit round-robin debts and the floor-guard cadence counter while preserving
+    /// measured path EWMAs so switching policies does not carry stale debt across modes.
     pub async fn set_scheduling_policy(&self, policy: ProxySchedulingPolicy) {
-        self.state.lock().await.scheduling_policy = policy;
+        let mut s = self.state.lock().await;
+        s.scheduling_policy = policy;
+        for fair in s.path_fair_state.values_mut() {
+            fair.debt_bytes = 0;
+            fair.last_dispatch = None;
+        }
+        s.floor_guard_forced_count = 0;
+    }
+
+    /// Benchmark-only: clears all adaptive/equal-share scheduler state (`path_throughput` including
+    /// decayed peak data, `path_fair_state`, and floor-guard counters) so each benchmark trial starts
+    /// clean. Do not call during normal user traffic.
+    pub async fn reset_scheduler_state_for_benchmark(&self) {
+        let mut s = self.state.lock().await;
+        s.path_throughput.clear();
+        s.path_fair_state.clear();
+        s.floor_guard_forced_count = 0;
+        s.floor_guard_forced_total = 0;
+        s.floor_guard_explore_total = 0;
     }
 
     /// Seeds an initial measured payload throughput estimate (in bps) for a path.
@@ -1012,10 +1056,7 @@ impl LocalProxyServer {
         let mut s = self.state.lock().await;
         let entry = s.path_throughput.entry(path_id.to_string()).or_default();
         entry.ewma_bps = Some(clamped);
-        if clamped > entry.peak_single_bps {
-            entry.peak_single_bps = clamped;
-        }
-        entry.peak_updated_at = Some(now);
+        entry.update_decayed_peak(clamped, now);
         entry.sample_count = entry.sample_count.max(1);
         entry.last_sample_at = Some(now);
         let fair = s.path_fair_state.entry(path_id.to_string()).or_default();
@@ -1086,6 +1127,8 @@ impl LocalProxyServer {
             recent_flow_diagnostics: s.recent_flow_diagnostics.clone(),
             recent_flow_spans: s.completed_flow_spans.clone(),
             per_path_measured_bps,
+            floor_guard_forced_total: s.floor_guard_forced_total,
+            floor_guard_explore_total: s.floor_guard_explore_total,
         }
     }
 }

@@ -36,6 +36,15 @@ const COLD_START_DEFAULT_BPS: f64 = 10_000_000.0;
 const MIN_THROUGHPUT_SAMPLE_BYTES: u64 = 4096;
 const EQUAL_SHARE_IMBALANCE_THRESHOLD_BPS: f64 = 1_500_000.0;
 const DEFAULT_FAIR_QUANTUM_BYTES: u64 = 262_144;
+/// Half-life (seconds) for decaying `peak_single_bps` toward current EWMA so transient bursts
+/// do not permanently wedge the Adaptive Floor Guard onto a single link.
+const PEAK_DECAY_HALF_LIFE_SECS: f64 = 30.0;
+/// Maximum sample age (seconds) for the Adaptive Floor Guard to treat path estimates as fresh.
+/// If any candidate path's `last_sample_at` is missing or older than this, the guard is inconclusive.
+const FLOOR_GUARD_STALE_SECS: u64 = 12;
+/// Deterministic exploration cadence while the Adaptive Floor Guard is forcing single-link dispatch:
+/// every Nth forced flow (1 in 10) is sent to the other healthy path to keep its EWMA fresh.
+const FLOOR_GUARD_EXPLORE_EVERY_N: u64 = 10;
 
 /// Flow scheduling policy for Mode A local proxy connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -200,6 +209,7 @@ pub struct LocalProxyTelemetry {
 struct PathThroughputState {
     ewma_bps: Option<f64>,
     peak_single_bps: f64,
+    peak_updated_at: Option<Instant>,
     sample_count: u64,
     last_sample_at: Option<Instant>,
     cold_start_dispatched: u64,
@@ -260,6 +270,9 @@ struct ProxyState {
     path_consecutive_successes: HashMap<String, u32>,
     path_last_error: HashMap<String, String>,
     scheduler_round_robin_index: usize,
+    /// Deterministic counter of consecutive dispatches while the Adaptive Floor Guard is active.
+    /// Used to send 1 in `FLOOR_GUARD_EXPLORE_EVERY_N` flows to the non-best healthy path.
+    floor_guard_forced_count: u64,
     scheduling_policy: ProxySchedulingPolicy,
     recent_flow_diagnostics: Vec<FlowDiagnosticRecord>,
     completed_flow_spans: Vec<FlowExecutionSpan>,
@@ -290,6 +303,7 @@ impl ProxyState {
             path_consecutive_successes: HashMap::new(),
             path_last_error: HashMap::new(),
             scheduler_round_robin_index: 0,
+            floor_guard_forced_count: 0,
             scheduling_policy: ProxySchedulingPolicy::Adaptive,
             recent_flow_diagnostics: Vec::new(),
             completed_flow_spans: Vec::new(),
@@ -439,11 +453,18 @@ impl ProxyState {
             None => inst_bps,
         };
         entry.ewma_bps = Some(new_ewma);
-        if new_ewma > entry.peak_single_bps {
-            entry.peak_single_bps = new_ewma;
-        }
+        let now = Instant::now();
+        let decayed_peak = match entry.peak_updated_at {
+            Some(prev_ts) => {
+                let decay = 0.5_f64.powf(prev_ts.elapsed().as_secs_f64() / PEAK_DECAY_HALF_LIFE_SECS);
+                entry.peak_single_bps * decay + new_ewma * (1.0 - decay)
+            }
+            None => new_ewma,
+        };
+        entry.peak_single_bps = decayed_peak.max(new_ewma);
+        entry.peak_updated_at = Some(now);
         entry.sample_count = entry.sample_count.saturating_add(1);
-        entry.last_sample_at = Some(Instant::now());
+        entry.last_sample_at = Some(now);
 
         let fair = self.path_fair_state.entry(path_id.to_string()).or_default();
         fair.bytes_ewma_bps = new_ewma;
@@ -509,7 +530,7 @@ impl ProxyState {
             let ewma = self
                 .path_fair_state
                 .get(&p.path_id)
-                .map(|f| f.bytes_ewma_bps)
+                .map(|f| if f.bytes_ewma_bps.is_finite() { f.bytes_ewma_bps } else { 0.0 })
                 .unwrap_or(0.0);
             if ewma < min_ewma {
                 min_ewma = ewma;
@@ -524,7 +545,8 @@ impl ProxyState {
             .unwrap_or(DEFAULT_FAIR_QUANTUM_BYTES)
             .min(i64::MAX as u64) as i64;
 
-        let chosen: &WanPathRecord = if imbalance < EQUAL_SHARE_IMBALANCE_THRESHOLD_BPS {
+        let balanced_branch = imbalance < EQUAL_SHARE_IMBALANCE_THRESHOLD_BPS;
+        let chosen: &WanPathRecord = if balanced_branch {
             // Deficit round-robin: select the path with the lowest debt_bytes
             // (tie-breaking on oldest last_dispatch).
             let mut candidates: Vec<(i64, Option<Instant>, &WanPathRecord)> = pool
@@ -545,7 +567,9 @@ impl ProxyState {
                 .iter()
                 .map(|&p| {
                     let fair = self.path_fair_state.get(&p.path_id);
-                    let ewma = fair.map(|f| f.bytes_ewma_bps).unwrap_or(0.0);
+                    let ewma = fair
+                        .map(|f| if f.bytes_ewma_bps.is_finite() { f.bytes_ewma_bps } else { 0.0 })
+                        .unwrap_or(0.0);
                     let debt = fair.map(|f| f.debt_bytes).unwrap_or(0);
                     let last = fair.and_then(|f| f.last_dispatch);
                     (ewma, debt, last, p)
@@ -559,9 +583,27 @@ impl ProxyState {
             candidates[0].3
         };
 
-        let fair_entry = self.path_fair_state.entry(chosen.path_id.clone()).or_default();
-        fair_entry.debt_bytes = fair_entry.debt_bytes.saturating_add(charge);
-        fair_entry.last_dispatch = Some(Instant::now());
+        let now = Instant::now();
+        {
+            let fair_entry = self.path_fair_state.entry(chosen.path_id.clone()).or_default();
+            if balanced_branch {
+                fair_entry.debt_bytes = fair_entry.debt_bytes.saturating_add(charge);
+            }
+            fair_entry.last_dispatch = Some(now);
+        }
+        if balanced_branch {
+            let min_debt = pool
+                .iter()
+                .map(|p| self.path_fair_state.get(&p.path_id).map(|f| f.debt_bytes).unwrap_or(0))
+                .min()
+                .unwrap_or(0);
+            if min_debt != 0 {
+                for &p in pool {
+                    let entry = self.path_fair_state.entry(p.path_id.clone()).or_default();
+                    entry.debt_bytes = entry.debt_bytes.saturating_sub(min_debt);
+                }
+            }
+        }
 
         let fb = pool
             .iter()
@@ -627,45 +669,75 @@ impl ProxyState {
             return (cold_path.clone(), fb);
         }
 
-        // Adaptive Floor Guard: if every path in `pool` has measured throughput and the
-        // predicted combined throughput drops below 95% of the best single link's peak/baseline
-        // throughput, force dispatch to the best single link to prevent aggregate regression.
+        // Adaptive Floor Guard:
+        // - Inconclusive: if any path in `pool` has no sample or `last_sample_at` older than
+        //   `FLOOR_GUARD_STALE_SECS`, reset `floor_guard_forced_count` and fall through to normal Adaptive.
+        // - Forcing single / Exploring: if all paths are fresh and `predicted_combined_bps < best_single_bps * 0.95`,
+        //   increment deterministic `floor_guard_forced_count`. Every `FLOOR_GUARD_EXPLORE_EVERY_N`-th forced
+        //   flow (1 in 10) explores the other healthy path so its EWMA stays fresh; the other 9 go to `best_path`.
+        // - Recovering: once `predicted_combined_bps >= best_single_bps * 0.95`, reset counter and resume normal Adaptive.
         if pool.len() >= 2 {
-            let mut all_measured = true;
+            let stale_limit = Duration::from_secs(FLOOR_GUARD_STALE_SECS);
+            let mut all_fresh = true;
             let mut predicted_combined_bps = 0.0_f64;
             let mut best_single_bps = 0.0_f64;
             let mut best_single_path: Option<&WanPathRecord> = None;
 
             for &p in &pool {
                 match self.path_throughput.get(&p.path_id) {
-                    Some(tp) if tp.ewma_bps.is_some() => {
-                        let ewma = tp.ewma_bps.unwrap_or(0.0);
-                        let single_peak = tp.peak_single_bps.max(ewma);
+                    Some(tp) => {
+                        let (Some(ewma), Some(last_ts)) = (tp.ewma_bps, tp.last_sample_at) else {
+                            all_fresh = false;
+                            break;
+                        };
+                        if last_ts.elapsed() > stale_limit {
+                            all_fresh = false;
+                            break;
+                        }
+                        let decayed_peak = match tp.peak_updated_at {
+                            Some(ts) => {
+                                let decay =
+                                    0.5_f64.powf(ts.elapsed().as_secs_f64() / PEAK_DECAY_HALF_LIFE_SECS);
+                                tp.peak_single_bps * decay + ewma * (1.0 - decay)
+                            }
+                            None => ewma,
+                        };
+                        let single_peak = decayed_peak.max(ewma);
                         predicted_combined_bps += ewma;
                         if single_peak > best_single_bps {
                             best_single_bps = single_peak;
                             best_single_path = Some(p);
                         }
                     }
-                    _ => {
-                        all_measured = false;
+                    None => {
+                        all_fresh = false;
                         break;
                     }
                 }
             }
 
-            if all_measured
+            if all_fresh
                 && best_single_bps > 0.0
                 && predicted_combined_bps < best_single_bps * 0.95
             {
                 if let Some(best_path) = best_single_path {
-                    let fb = pool
+                    self.floor_guard_forced_count = self.floor_guard_forced_count.wrapping_add(1);
+                    let other_path = pool
                         .iter()
                         .copied()
-                        .find(|p| p.path_id != best_path.path_id)
-                        .cloned();
-                    return (best_path.clone(), fb);
+                        .find(|p| p.path_id != best_path.path_id);
+                    if self
+                        .floor_guard_forced_count
+                        .is_multiple_of(FLOOR_GUARD_EXPLORE_EVERY_N)
+                    {
+                        if let Some(explore) = other_path {
+                            return (explore.clone(), Some(best_path.clone()));
+                        }
+                    }
+                    return (best_path.clone(), other_path.cloned());
                 }
+            } else {
+                self.floor_guard_forced_count = 0;
             }
         }
 
@@ -936,14 +1008,16 @@ impl LocalProxyServer {
             return;
         }
         let clamped = throughput_bps.clamp(1_000.0, 20_000_000_000.0);
+        let now = Instant::now();
         let mut s = self.state.lock().await;
         let entry = s.path_throughput.entry(path_id.to_string()).or_default();
         entry.ewma_bps = Some(clamped);
         if clamped > entry.peak_single_bps {
             entry.peak_single_bps = clamped;
         }
+        entry.peak_updated_at = Some(now);
         entry.sample_count = entry.sample_count.max(1);
-        entry.last_sample_at = Some(Instant::now());
+        entry.last_sample_at = Some(now);
         let fair = s.path_fair_state.entry(path_id.to_string()).or_default();
         fair.bytes_ewma_bps = clamped;
     }

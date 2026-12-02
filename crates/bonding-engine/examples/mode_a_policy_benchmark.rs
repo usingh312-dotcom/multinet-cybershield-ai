@@ -6,7 +6,7 @@
 //!
 //! Usage:
 //!   cargo run --release -p bonding-engine --example mode_a_policy_benchmark -- \
-//!     --profile large --rounds 1 --duration-secs 8 --idle-secs 3
+//!     --modes single_a --profile large --rounds 1 --duration-secs 8 --idle-secs 3 --output-tag plumbing
 
 use bonding_engine::local_proxy::{LocalProxyConfig, LocalProxyServer, ProxySchedulingPolicy};
 use bonding_engine::wan_registry::{WanPathRecord, WanPathRegistry, WanPolicy};
@@ -52,24 +52,87 @@ impl Profile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TrialMode {
+    SingleA,
+    SingleB,
+    Adaptive,
+    BalancedEqualShare,
+    RoundRobin,
+}
+
+impl TrialMode {
+    const ALL: [TrialMode; 5] = [
+        TrialMode::SingleA,
+        TrialMode::SingleB,
+        TrialMode::Adaptive,
+        TrialMode::BalancedEqualShare,
+        TrialMode::RoundRobin,
+    ];
+
+    fn from_slug(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "single_a" => Ok(TrialMode::SingleA),
+            "single_b" => Ok(TrialMode::SingleB),
+            "adaptive" => Ok(TrialMode::Adaptive),
+            "balanced_equal_share" => Ok(TrialMode::BalancedEqualShare),
+            "round_robin" => Ok(TrialMode::RoundRobin),
+            other => Err(format!(
+                "invalid mode '{other}' (expected single_a,single_b,adaptive,balanced_equal_share,round_robin)"
+            )),
+        }
+    }
+
+    fn slug(self) -> &'static str {
+        match self {
+            TrialMode::SingleA => "single_a",
+            TrialMode::SingleB => "single_b",
+            TrialMode::Adaptive => "adaptive",
+            TrialMode::BalancedEqualShare => "balanced_equal_share",
+            TrialMode::RoundRobin => "round_robin",
+        }
+    }
+
+    fn policy(self) -> ProxySchedulingPolicy {
+        match self {
+            TrialMode::SingleA | TrialMode::SingleB | TrialMode::Adaptive => {
+                ProxySchedulingPolicy::Adaptive
+            }
+            TrialMode::BalancedEqualShare => ProxySchedulingPolicy::BalancedEqualShare,
+            TrialMode::RoundRobin => ProxySchedulingPolicy::RoundRobin,
+        }
+    }
+
+    fn is_dual(self) -> bool {
+        matches!(
+            self,
+            TrialMode::Adaptive | TrialMode::BalancedEqualShare | TrialMode::RoundRobin
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct CliConfig {
     profile: Profile,
+    modes: Vec<TrialMode>,
     duration_secs: u64,
     rounds: usize,
     idle_secs: u64,
     workers: usize,
     output_dir: PathBuf,
+    output_tag: Option<String>,
 }
 
 fn parse_cli() -> Result<CliConfig, String> {
     let mut cfg = CliConfig {
         profile: Profile::Small,
+        modes: TrialMode::ALL.to_vec(),
         duration_secs: 30,
         rounds: 3,
         idle_secs: 10,
         workers: 8,
         output_dir: PathBuf::from("benchmark-output"),
+        output_tag: None,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -89,6 +152,20 @@ fn parse_cli() -> Result<CliConfig, String> {
                     "large" => Profile::Large,
                     other => return Err(format!("invalid --profile '{other}' (use small|large)")),
                 };
+                i += 2;
+            }
+            "--modes" => {
+                let v = next_val(i)?;
+                let mut parsed = Vec::new();
+                for part in v.split(',') {
+                    if !part.trim().is_empty() {
+                        parsed.push(TrialMode::from_slug(part)?);
+                    }
+                }
+                if parsed.is_empty() {
+                    return Err("--modes must specify at least one mode".to_string());
+                }
+                cfg.modes = parsed;
                 i += 2;
             }
             "--duration-secs" => {
@@ -119,6 +196,24 @@ fn parse_cli() -> Result<CliConfig, String> {
                 cfg.output_dir = PathBuf::from(next_val(i)?);
                 i += 2;
             }
+            "--output-tag" => {
+                let raw = next_val(i)?.trim();
+                if raw.is_empty() {
+                    return Err("--output-tag cannot be empty".to_string());
+                }
+                let sanitized: String = raw
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                cfg.output_tag = Some(sanitized);
+                i += 2;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -128,59 +223,24 @@ fn parse_cli() -> Result<CliConfig, String> {
     Ok(cfg)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum TrialMode {
-    SingleA,
-    SingleB,
-    Adaptive,
-    BalancedEqualShare,
-    RoundRobin,
-}
-
-impl TrialMode {
-    const ALL: [TrialMode; 5] = [
-        TrialMode::SingleA,
-        TrialMode::SingleB,
-        TrialMode::Adaptive,
-        TrialMode::BalancedEqualShare,
-        TrialMode::RoundRobin,
-    ];
-
-    fn slug(self) -> &'static str {
-        match self {
-            TrialMode::SingleA => "single_a",
-            TrialMode::SingleB => "single_b",
-            TrialMode::Adaptive => "adaptive",
-            TrialMode::BalancedEqualShare => "balanced_equal_share",
-            TrialMode::RoundRobin => "round_robin",
-        }
-    }
-
-    fn policy(self) -> ProxySchedulingPolicy {
-        match self {
-            TrialMode::SingleA | TrialMode::SingleB | TrialMode::Adaptive => {
-                ProxySchedulingPolicy::Adaptive
-            }
-            TrialMode::BalancedEqualShare => ProxySchedulingPolicy::BalancedEqualShare,
-            TrialMode::RoundRobin => ProxySchedulingPolicy::RoundRobin,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 struct AdapterDescriptor {
     role: String,
+    interface_id: String,
     path_id: String,
     name: String,
     description: String,
+    kind: String,
     if_index: u32,
     local_ip: String,
     gateway: Option<String>,
     public_ip_masked: String,
+    reachable: bool,
 }
 
 #[derive(Debug, Clone)]
 struct LiveAdapter {
+    interface_id: String,
     path_id: String,
     name: String,
     description: String,
@@ -188,12 +248,14 @@ struct LiveAdapter {
     ipv4: Ipv4Addr,
     gateway: Option<Ipv4Addr>,
     kind: InterfaceKind,
+    role_tag: &'static str,
 }
 
-fn discover_dual_adapters() -> Result<(LiveAdapter, LiveAdapter), String> {
+/// Dynamically enumerates all active physical WAN-capable adapters (Wi-Fi, Ethernet, USB tethering),
+/// using stable interface IDs and excluding virtual, loopback, Bluetooth PAN, and VPN adapters.
+fn discover_physical_adapters() -> Result<Vec<LiveAdapter>, String> {
     let ifaces = discover_interfaces().map_err(|e| format!("discover_interfaces failed: {e}"))?;
-    let mut wifi: Option<LiveAdapter> = None;
-    let mut eth: Option<LiveAdapter> = None;
+    let mut adapters = Vec::new();
 
     for iface in ifaces {
         if !iface.is_up || iface.operational_status != OperationalStatus::Up {
@@ -210,67 +272,86 @@ fn discover_dual_adapters() -> Result<(LiveAdapter, LiveAdapter), String> {
             IpAddr::V4(v4) => Some(*v4),
             _ => None,
         });
+
         let name_l = iface.name.to_lowercase();
         let desc_l = iface.description.to_lowercase();
-        let is_virtual = desc_l.contains("virtual")
+        let is_excluded = matches!(iface.kind, InterfaceKind::Loopback | InterfaceKind::Virtual)
+            || desc_l.contains("virtual")
             || desc_l.contains("vmware")
             || desc_l.contains("hyper-v")
             || desc_l.contains("wintun")
+            || desc_l.contains("wireguard")
+            || desc_l.contains("tailscale")
+            || desc_l.contains("zerotier")
             || desc_l.contains("tap-")
+            || desc_l.contains("openvpn")
+            || desc_l.contains("vpn")
             || desc_l.contains("loopback")
-            || name_l.contains("vethernet");
-        if is_virtual {
+            || desc_l.contains("bluetooth")
+            || name_l.contains("vethernet")
+            || name_l.contains("wsl");
+        if is_excluded {
             continue;
         }
 
+        let is_usb_tether = desc_l.contains("remote ndis")
+            || desc_l.contains("internet sharing")
+            || desc_l.contains("usb")
+            || desc_l.contains("android")
+            || desc_l.contains("apple mobile");
         let is_wifi = iface.kind == InterfaceKind::Wifi
             || name_l.contains("wi-fi")
             || name_l.contains("wifi")
             || desc_l.contains("wireless")
             || desc_l.contains("802.11");
-        let is_eth = iface.kind == InterfaceKind::Ethernet
-            || name_l.contains("ethernet")
-            || desc_l.contains("remote ndis")
-            || desc_l.contains("internet sharing")
-            || desc_l.contains("usb");
+        let is_eth = iface.kind == InterfaceKind::Ethernet || is_usb_tether || name_l.contains("ethernet");
 
-        if is_wifi && wifi.is_none() {
-            wifi = Some(LiveAdapter {
-                path_id: format!("wifi-if{}", iface.interface_index),
-                name: iface.name,
-                description: iface.description,
-                if_index: iface.interface_index,
-                ipv4,
-                gateway,
-                kind: InterfaceKind::Wifi,
-            });
-        } else if is_eth && eth.is_none() {
-            eth = Some(LiveAdapter {
-                path_id: format!("eth-if{}", iface.interface_index),
-                name: iface.name,
-                description: iface.description,
-                if_index: iface.interface_index,
-                ipv4,
-                gateway,
-                kind: InterfaceKind::Ethernet,
-            });
+        if !is_wifi && !is_eth {
+            continue;
         }
+
+        let (kind, role_tag) = if is_wifi {
+            (InterfaceKind::Wifi, "wifi")
+        } else if is_usb_tether {
+            (InterfaceKind::Ethernet, "usb_tether")
+        } else {
+            (InterfaceKind::Ethernet, "ethernet")
+        };
+
+        let stable_id = if iface.id.is_empty() {
+            format!("if-{}", iface.interface_index)
+        } else {
+            iface.id.clone()
+        };
+        let path_id = format!("{role_tag}-if{}", iface.interface_index);
+
+        adapters.push(LiveAdapter {
+            interface_id: stable_id,
+            path_id,
+            name: iface.name,
+            description: iface.description,
+            if_index: iface.interface_index,
+            ipv4,
+            gateway,
+            kind,
+            role_tag,
+        });
     }
 
-    match (wifi, eth) {
-        (Some(w), Some(e)) => Ok((w, e)),
-        (w, e) => Err(format!(
-            "Dual physical adapters required (found wifi={}, eth={})",
-            w.is_some(),
-            e.is_some()
-        )),
-    }
+    // Deterministic order: Wi-Fi first (Adapter A), then USB tethering / Ethernet (Adapter B+)
+    adapters.sort_by_key(|a| match a.role_tag {
+        "wifi" => (0u8, a.if_index),
+        "usb_tether" => (1u8, a.if_index),
+        _ => (2u8, a.if_index),
+    });
+
+    Ok(adapters)
 }
 
 fn to_wan_record(a: &LiveAdapter) -> WanPathRecord {
     WanPathRecord {
         path_id: a.path_id.clone(),
-        interface_id: a.path_id.clone(),
+        interface_id: a.interface_id.clone(),
         interface_name: a.name.clone(),
         mac_address: None,
         kind: a.kind,
@@ -288,7 +369,7 @@ fn to_wan_record(a: &LiveAdapter) -> WanPathRecord {
         last_error: None,
         tx_bytes: 0,
         acked_bytes: 0,
-        adapter_guid: a.path_id.clone(),
+        adapter_guid: a.interface_id.clone(),
         interface_index: a.if_index,
         relay_observed_ip: None,
         authenticated: true,
@@ -386,27 +467,20 @@ async fn probe_public_ip(proxy_addr: SocketAddr) -> Result<String, String> {
 
 async fn set_registry_availability(
     registry: &Arc<Mutex<WanPathRegistry>>,
-    wifi_id: &str,
-    eth_id: &str,
-    wifi_on: bool,
-    eth_on: bool,
+    enabled_ids: &[&str],
 ) {
     let mut reg = registry.lock().await;
-    if let Some(p) = reg.get_path_mut(wifi_id) {
-        p.available = wifi_on;
-        p.state = if wifi_on {
-            PathHealth::Healthy
-        } else {
-            PathHealth::Unhealthy
-        };
-    }
-    if let Some(p) = reg.get_path_mut(eth_id) {
-        p.available = eth_on;
-        p.state = if eth_on {
-            PathHealth::Healthy
-        } else {
-            PathHealth::Unhealthy
-        };
+    let all_ids: Vec<String> = reg.list_paths().into_iter().map(|p| p.path_id).collect();
+    for id in all_ids {
+        let on = enabled_ids.iter().any(|&e| e == id);
+        if let Some(p) = reg.get_path_mut(&id) {
+            p.available = on;
+            p.state = if on {
+                PathHealth::Healthy
+            } else {
+                PathHealth::Unhealthy
+            };
+        }
     }
 }
 
@@ -436,6 +510,8 @@ struct SecondSample {
     os_eth_tx_mbps: f64,
     abs_imbalance_mbps: f64,
     os_abs_imbalance_mbps: f64,
+    wifi_ewma_mbps: f64,
+    eth_ewma_mbps: f64,
     wifi_flows_total: u64,
     eth_flows_total: u64,
     wifi_inflight: usize,
@@ -453,11 +529,17 @@ struct TrialResult {
     round: usize,
     invalid: bool,
     abort_reason: Option<String>,
-    duration_actual_secs: f64,
+    active_window_secs: f64,
+    drain_window_secs: f64,
     idle_bg_wifi_rx_mbps: f64,
     idle_bg_eth_rx_mbps: f64,
     idle_bg_wifi_tx_mbps: f64,
     idle_bg_eth_tx_mbps: f64,
+    proxy_rx_bytes_total: u64,
+    app_rx_bytes_total: u64,
+    os_net_rx_bytes_total: u64,
+    os_wifi_rx_bytes: u64,
+    os_eth_rx_bytes: u64,
     proxy_wifi_mbps: f64,
     proxy_eth_mbps: f64,
     proxy_total_mbps: f64,
@@ -467,14 +549,15 @@ struct TrialResult {
     os_net_total_rx_mbps: f64,
     proxy_vs_os_diff_pct: f64,
     app_vs_os_diff_pct: f64,
+    proxy_vs_app_diff_pct: f64,
     os_diff_warning: bool,
-    steady_wifi_median_mbps: f64,
-    steady_eth_median_mbps: f64,
-    steady_total_median_mbps: f64,
-    steady_imbalance_median_mbps: f64,
-    steady_imbalance_p90_mbps: f64,
+    steady_os_wifi_median_mbps: f64,
+    steady_os_eth_median_mbps: f64,
+    steady_os_total_median_mbps: f64,
     steady_os_imbalance_median_mbps: f64,
     steady_os_imbalance_p90_mbps: f64,
+    steady_proxy_imbalance_median_mbps: f64,
+    steady_proxy_imbalance_p90_mbps: f64,
     settle_sec: Option<u64>,
     wifi_flows_dispatched: u64,
     eth_flows_dispatched: u64,
@@ -505,10 +588,16 @@ struct BenchmarkSummary {
     duration_secs: u64,
     rounds: usize,
     idle_secs: u64,
+    output_tag: Option<String>,
+    modes_requested: Vec<String>,
+    accounting_note: String,
     adapters: Vec<AdapterDescriptor>,
-    same_upstream: bool,
-    dynamic_best_single_mbps: f64,
-    dynamic_total_floor_mbps: f64,
+    topology_label: String,
+    same_upstream: Option<bool>,
+    dynamic_best_single_os_mbps: f64,
+    dynamic_total_floor_os_mbps: f64,
+    total_os_rx_bytes_all_trials: u64,
+    total_app_rx_bytes_all_trials: u64,
     trials: Vec<TrialResult>,
 }
 
@@ -522,6 +611,15 @@ fn percentile(vals: &[f64], p: f64) -> f64 {
         .round()
         .clamp(0.0, (sorted.len() - 1) as f64) as usize;
     sorted[idx]
+}
+
+fn pct_diff(a: f64, b: f64) -> f64 {
+    let denom = a.max(b);
+    if denom > 0.001 {
+        ((a - b).abs() / denom) * 100.0
+    } else {
+        0.0
+    }
 }
 
 fn git_short_head() -> String {
@@ -544,8 +642,8 @@ async fn run_single_trial(
     proxy: &Arc<LocalProxyServer>,
     proxy_addr: SocketAddr,
     registry: &Arc<Mutex<WanPathRegistry>>,
-    wifi: &LiveAdapter,
-    eth: &LiveAdapter,
+    adapter_a: Option<&LiveAdapter>,
+    adapter_b: Option<&LiveAdapter>,
     mode: TrialMode,
     round: usize,
     cfg: &CliConfig,
@@ -558,31 +656,58 @@ async fn run_single_trial(
     let os_idle_end = read_os_octets()?;
     let idle_elapsed = idle_t0.elapsed().as_secs_f64().max(0.001);
 
-    let (w_idle_in0, w_idle_out0) = os_idle_start.get(&wifi.if_index).copied().unwrap_or((0, 0));
-    let (w_idle_in1, w_idle_out1) = os_idle_end.get(&wifi.if_index).copied().unwrap_or((0, 0));
-    let (e_idle_in0, e_idle_out0) = os_idle_start.get(&eth.if_index).copied().unwrap_or((0, 0));
-    let (e_idle_in1, e_idle_out1) = os_idle_end.get(&eth.if_index).copied().unwrap_or((0, 0));
+    let read_pair = |m: &HashMap<u32, (u64, u64)>, ad: Option<&LiveAdapter>| -> (u64, u64) {
+        ad.and_then(|a| m.get(&a.if_index).copied()).unwrap_or((0, 0))
+    };
 
-    let idle_bg_wifi_rx_mbps = (w_idle_in1.saturating_sub(w_idle_in0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
-    let idle_bg_wifi_tx_mbps = (w_idle_out1.saturating_sub(w_idle_out0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
-    let idle_bg_eth_rx_mbps = (e_idle_in1.saturating_sub(e_idle_in0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
-    let idle_bg_eth_tx_mbps = (e_idle_out1.saturating_sub(e_idle_out0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
+    let (w_idle_in0, w_idle_out0) = read_pair(&os_idle_start, adapter_a);
+    let (w_idle_in1, w_idle_out1) = read_pair(&os_idle_end, adapter_a);
+    let (e_idle_in0, e_idle_out0) = read_pair(&os_idle_start, adapter_b);
+    let (e_idle_in1, e_idle_out1) = read_pair(&os_idle_end, adapter_b);
+
+    let idle_bg_wifi_rx_mbps =
+        (w_idle_in1.saturating_sub(w_idle_in0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
+    let idle_bg_wifi_tx_mbps =
+        (w_idle_out1.saturating_sub(w_idle_out0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
+    let idle_bg_eth_rx_mbps =
+        (e_idle_in1.saturating_sub(e_idle_in0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
+    let idle_bg_eth_tx_mbps =
+        (e_idle_out1.saturating_sub(e_idle_out0) as f64 * 8.0) / (idle_elapsed * 1_000_000.0);
 
     // 2. Configure adapter availability, policy, and clean benchmark scheduler state
-    let (wifi_on, eth_on) = match mode {
-        TrialMode::SingleA => (true, false),
-        TrialMode::SingleB => (false, true),
-        _ => (true, true),
-    };
-    set_registry_availability(registry, &wifi.path_id, &eth.path_id, wifi_on, eth_on).await;
+    let mut enabled_ids: Vec<&str> = Vec::new();
+    match mode {
+        TrialMode::SingleA => {
+            if let Some(a) = adapter_a {
+                enabled_ids.push(&a.path_id);
+            }
+        }
+        TrialMode::SingleB => {
+            if let Some(b) = adapter_b {
+                enabled_ids.push(&b.path_id);
+            }
+        }
+        _ => {
+            if let Some(a) = adapter_a {
+                enabled_ids.push(&a.path_id);
+            }
+            if let Some(b) = adapter_b {
+                enabled_ids.push(&b.path_id);
+            }
+        }
+    }
+    set_registry_availability(registry, &enabled_ids).await;
     proxy.set_scheduling_policy(mode.policy()).await;
     proxy.reset_scheduler_state_for_benchmark().await;
 
+    let a_id = adapter_a.map(|a| a.path_id.as_str()).unwrap_or("");
+    let b_id = adapter_b.map(|b| b.path_id.as_str()).unwrap_or("");
+
     let base_tel = proxy.snapshot_telemetry().await;
-    let base_wifi_rx = base_tel.per_path_rx_bytes.get(&wifi.path_id).copied().unwrap_or(0);
-    let base_eth_rx = base_tel.per_path_rx_bytes.get(&eth.path_id).copied().unwrap_or(0);
-    let base_wifi_flows = base_tel.per_path_total_flows.get(&wifi.path_id).copied().unwrap_or(0);
-    let base_eth_flows = base_tel.per_path_total_flows.get(&eth.path_id).copied().unwrap_or(0);
+    let base_wifi_rx = base_tel.per_path_rx_bytes.get(a_id).copied().unwrap_or(0);
+    let base_eth_rx = base_tel.per_path_rx_bytes.get(b_id).copied().unwrap_or(0);
+    let base_wifi_flows = base_tel.per_path_total_flows.get(a_id).copied().unwrap_or(0);
+    let base_eth_flows = base_tel.per_path_total_flows.get(b_id).copied().unwrap_or(0);
     let mut seen_span_ids: HashMap<u64, bool> = base_tel
         .recent_flow_spans
         .iter()
@@ -591,17 +716,17 @@ async fn run_single_trial(
     let baseline_span_count = seen_span_ids.len();
 
     let os_start = read_os_octets()?;
-    let (mut prev_os_w_in, mut prev_os_w_out) = os_start.get(&wifi.if_index).copied().unwrap_or((0, 0));
-    let (mut prev_os_e_in, mut prev_os_e_out) = os_start.get(&eth.if_index).copied().unwrap_or((0, 0));
-    let (start_os_w_in, _) = (prev_os_w_in, prev_os_w_out);
-    let (start_os_e_in, _) = (prev_os_e_in, prev_os_e_out);
+    let (mut prev_os_w_in, mut prev_os_w_out) = read_pair(&os_start, adapter_a);
+    let (mut prev_os_e_in, mut prev_os_e_out) = read_pair(&os_start, adapter_b);
+    let start_os_w_in = prev_os_w_in;
+    let start_os_e_in = prev_os_e_in;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(WorkerCounters::default());
     let url = format!("{TARGET_BASE_URL}?bytes={}", cfg.profile.chunk_bytes());
     let expected_bytes = cfg.profile.chunk_bytes() as u64;
 
-    // 3. Launch 8 concurrent HTTPS workers through LocalProxyServer
+    // 3. Launch concurrent HTTPS workers through LocalProxyServer
     let mut handles = Vec::with_capacity(cfg.workers);
     for _ in 0..cfg.workers {
         let stop = Arc::clone(&stop_flag);
@@ -612,7 +737,10 @@ async fn run_single_trial(
             while !stop.load(Ordering::Relaxed) {
                 let send_fut = client
                     .get(&req_url)
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36")
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
+                    )
                     .header("Accept", "*/*")
                     .header("Referer", "https://speed.cloudflare.com/")
                     .header("Origin", "https://speed.cloudflare.com")
@@ -705,16 +833,31 @@ async fn run_single_trial(
 
         let tel = proxy.snapshot_telemetry().await;
         for sp in &tel.recent_flow_spans {
-            seen_span_ids.entry(sp.flow_id).or_insert(sp.ip_unicast_if_verified);
+            seen_span_ids
+                .entry(sp.flow_id)
+                .or_insert(sp.ip_unicast_if_verified);
         }
-        let cur_w_rx = tel.per_path_rx_bytes.get(&wifi.path_id).copied().unwrap_or(0);
-        let cur_e_rx = tel.per_path_rx_bytes.get(&eth.path_id).copied().unwrap_or(0);
-        let cur_w_flows = tel.per_path_total_flows.get(&wifi.path_id).copied().unwrap_or(0).saturating_sub(base_wifi_flows);
-        let cur_e_flows = tel.per_path_total_flows.get(&eth.path_id).copied().unwrap_or(0).saturating_sub(base_eth_flows);
-        let w_inflight = tel.per_path_active_flows.get(&wifi.path_id).copied().unwrap_or(0);
-        let e_inflight = tel.per_path_active_flows.get(&eth.path_id).copied().unwrap_or(0);
+        let cur_w_rx = tel.per_path_rx_bytes.get(a_id).copied().unwrap_or(0);
+        let cur_e_rx = tel.per_path_rx_bytes.get(b_id).copied().unwrap_or(0);
+        let cur_w_flows = tel
+            .per_path_total_flows
+            .get(a_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(base_wifi_flows);
+        let cur_e_flows = tel
+            .per_path_total_flows
+            .get(b_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(base_eth_flows);
+        let w_inflight = tel.per_path_active_flows.get(a_id).copied().unwrap_or(0);
+        let e_inflight = tel.per_path_active_flows.get(b_id).copied().unwrap_or(0);
         wifi_max_inflight = wifi_max_inflight.max(w_inflight);
         eth_max_inflight = eth_max_inflight.max(e_inflight);
+
+        let wifi_ewma_mbps = tel.per_path_measured_bps.get(a_id).copied().unwrap_or(0.0) / 1_000_000.0;
+        let eth_ewma_mbps = tel.per_path_measured_bps.get(b_id).copied().unwrap_or(0.0) / 1_000_000.0;
 
         let cur_app_rx = counters.app_rx_bytes.load(Ordering::Relaxed);
         let wifi_mbps = (cur_w_rx.saturating_sub(prev_w_rx) as f64 * 8.0) / (dt * 1_000_000.0);
@@ -725,12 +868,14 @@ async fn run_single_trial(
         prev_app_rx = cur_app_rx;
 
         let os_now = read_os_octets().unwrap_or_default();
-        let (os_w_in, os_w_out) = os_now.get(&wifi.if_index).copied().unwrap_or((prev_os_w_in, prev_os_w_out));
-        let (os_e_in, os_e_out) = os_now.get(&eth.if_index).copied().unwrap_or((prev_os_e_in, prev_os_e_out));
+        let (os_w_in, os_w_out) = read_pair(&os_now, adapter_a);
+        let (os_e_in, os_e_out) = read_pair(&os_now, adapter_b);
         let os_wifi_mbps = (os_w_in.saturating_sub(prev_os_w_in) as f64 * 8.0) / (dt * 1_000_000.0);
         let os_eth_mbps = (os_e_in.saturating_sub(prev_os_e_in) as f64 * 8.0) / (dt * 1_000_000.0);
-        let os_wifi_tx_mbps = (os_w_out.saturating_sub(prev_os_w_out) as f64 * 8.0) / (dt * 1_000_000.0);
-        let os_eth_tx_mbps = (os_e_out.saturating_sub(prev_os_e_out) as f64 * 8.0) / (dt * 1_000_000.0);
+        let os_wifi_tx_mbps =
+            (os_w_out.saturating_sub(prev_os_w_out) as f64 * 8.0) / (dt * 1_000_000.0);
+        let os_eth_tx_mbps =
+            (os_e_out.saturating_sub(prev_os_e_out) as f64 * 8.0) / (dt * 1_000_000.0);
         prev_os_w_in = os_w_in;
         prev_os_w_out = os_w_out;
         prev_os_e_in = os_e_in;
@@ -756,6 +901,8 @@ async fn run_single_trial(
             os_eth_tx_mbps,
             abs_imbalance_mbps: (wifi_mbps - eth_mbps).abs(),
             os_abs_imbalance_mbps: (os_wifi_mbps - os_eth_mbps).abs(),
+            wifi_ewma_mbps,
+            eth_ewma_mbps,
             wifi_flows_total: cur_w_flows,
             eth_flows_total: cur_e_flows,
             wifi_inflight: w_inflight,
@@ -778,64 +925,93 @@ async fn run_single_trial(
         }
     }
 
-    // 5. Stop workers and drain briefly so flow-end proxy telemetry finalizes
+    // 5. Stop workers, safely drain/abort outstanding flows, then capture ALL three final byte
+    //    counters at the same post-drain boundary so proxy, app, and OS totals cover the same window.
     stop_flag.store(true, Ordering::Relaxed);
-    let duration_actual_secs = trial_t0.elapsed().as_secs_f64().max(0.001);
-    let os_end = read_os_octets().unwrap_or_default();
+    let active_window_secs = trial_t0.elapsed().as_secs_f64().max(0.001);
     for h in handles {
-        let _ = tokio::time::timeout(Duration::from_millis(1500), h).await;
+        let abort_handle = h.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(1500), h).await.is_err() {
+            abort_handle.abort();
+        }
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait briefly until proxy active_flows hits 0 (up to 1s) so flow-end per_path_rx_bytes commits.
+    let drain_deadline = Instant::now() + Duration::from_millis(1000);
+    while Instant::now() < drain_deadline {
+        if proxy.snapshot_telemetry().await.active_flows_count == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
+    let drain_window_secs = trial_t0.elapsed().as_secs_f64().max(0.001);
+    let os_end = read_os_octets().unwrap_or_default();
     let end_tel = proxy.snapshot_telemetry().await;
     for sp in &end_tel.recent_flow_spans {
-        seen_span_ids.entry(sp.flow_id).or_insert(sp.ip_unicast_if_verified);
+        seen_span_ids
+            .entry(sp.flow_id)
+            .or_insert(sp.ip_unicast_if_verified);
     }
 
-    let proxy_w_bytes = end_tel.per_path_rx_bytes.get(&wifi.path_id).copied().unwrap_or(0).saturating_sub(base_wifi_rx);
-    let proxy_e_bytes = end_tel.per_path_rx_bytes.get(&eth.path_id).copied().unwrap_or(0).saturating_sub(base_eth_rx);
-    let proxy_wifi_mbps = (proxy_w_bytes as f64 * 8.0) / (duration_actual_secs * 1_000_000.0);
-    let proxy_eth_mbps = (proxy_e_bytes as f64 * 8.0) / (duration_actual_secs * 1_000_000.0);
+    let proxy_w_bytes = end_tel
+        .per_path_rx_bytes
+        .get(a_id)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(base_wifi_rx);
+    let proxy_e_bytes = end_tel
+        .per_path_rx_bytes
+        .get(b_id)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(base_eth_rx);
+    let proxy_rx_bytes_total = proxy_w_bytes.saturating_add(proxy_e_bytes);
+
+    let app_rx_bytes_total = counters.app_rx_bytes.load(Ordering::Relaxed);
+
+    let (end_os_w_in, _) = read_pair(&os_end, adapter_a);
+    let (end_os_e_in, _) = read_pair(&os_end, adapter_b);
+    let os_wifi_rx_bytes = end_os_w_in.saturating_sub(start_os_w_in);
+    let os_eth_rx_bytes = end_os_e_in.saturating_sub(start_os_e_in);
+
+    // Subtract expected idle background bytes over the same drain_window_secs
+    let bg_w_bytes = ((idle_bg_wifi_rx_mbps * 1_000_000.0 / 8.0) * drain_window_secs) as u64;
+    let bg_e_bytes = ((idle_bg_eth_rx_mbps * 1_000_000.0 / 8.0) * drain_window_secs) as u64;
+    let os_net_w_bytes = os_wifi_rx_bytes.saturating_sub(bg_w_bytes);
+    let os_net_e_bytes = os_eth_rx_bytes.saturating_sub(bg_e_bytes);
+    let os_net_rx_bytes_total = os_net_w_bytes.saturating_add(os_net_e_bytes);
+
+    // Compute Mbps over active_window_secs (when workers were actively pulling)
+    let proxy_wifi_mbps = (proxy_w_bytes as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let proxy_eth_mbps = (proxy_e_bytes as f64 * 8.0) / (active_window_secs * 1_000_000.0);
     let proxy_total_mbps = proxy_wifi_mbps + proxy_eth_mbps;
+    let app_payload_mbps = (app_rx_bytes_total as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let os_wifi_rx_mbps = (os_net_w_bytes as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let os_eth_rx_mbps = (os_net_e_bytes as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let os_net_total_rx_mbps = os_wifi_rx_mbps + os_eth_rx_mbps;
 
-    let app_bytes = counters.app_rx_bytes.load(Ordering::Relaxed);
-    let app_payload_mbps = (app_bytes as f64 * 8.0) / (duration_actual_secs * 1_000_000.0);
+    let proxy_vs_os_diff_pct = pct_diff(proxy_rx_bytes_total as f64, os_net_rx_bytes_total as f64);
+    let app_vs_os_diff_pct = pct_diff(app_rx_bytes_total as f64, os_net_rx_bytes_total as f64);
+    let proxy_vs_app_diff_pct = pct_diff(proxy_rx_bytes_total as f64, app_rx_bytes_total as f64);
 
-    let (end_os_w_in, _) = os_end.get(&wifi.if_index).copied().unwrap_or((start_os_w_in, 0));
-    let (end_os_e_in, _) = os_end.get(&eth.if_index).copied().unwrap_or((start_os_e_in, 0));
-    let os_wifi_rx_mbps = (end_os_w_in.saturating_sub(start_os_w_in) as f64 * 8.0) / (duration_actual_secs * 1_000_000.0);
-    let os_eth_rx_mbps = (end_os_e_in.saturating_sub(start_os_e_in) as f64 * 8.0) / (duration_actual_secs * 1_000_000.0);
-    let os_net_total_rx_mbps = ((os_wifi_rx_mbps - idle_bg_wifi_rx_mbps).max(0.0))
-        + ((os_eth_rx_mbps - idle_bg_eth_rx_mbps).max(0.0));
-
-    let proxy_vs_os_diff_pct = if os_net_total_rx_mbps > 0.1 {
-        ((proxy_total_mbps - os_net_total_rx_mbps) / os_net_total_rx_mbps).abs() * 100.0
-    } else {
-        0.0
-    };
-    let app_vs_os_diff_pct = if os_net_total_rx_mbps > 0.1 {
-        ((app_payload_mbps - os_net_total_rx_mbps) / os_net_total_rx_mbps).abs() * 100.0
-    } else {
-        0.0
-    };
-
-    // Steady-state statistics (exclude sec 0..=4 when duration > 5s; otherwise use all available)
+    // Steady-state statistics (exclude sec 0..=4 when duration > 5s; OS counters are primary)
     let steady: Vec<&SecondSample> = if samples.len() > 5 {
         samples.iter().filter(|s| s.sec >= 5).collect()
     } else {
         samples.iter().collect()
     };
-    let st_wifi: Vec<f64> = steady.iter().map(|s| s.wifi_mbps).collect();
-    let st_eth: Vec<f64> = steady.iter().map(|s| s.eth_mbps).collect();
-    let st_tot: Vec<f64> = steady.iter().map(|s| s.total_mbps).collect();
-    let st_imb: Vec<f64> = steady.iter().map(|s| s.abs_imbalance_mbps).collect();
+    let st_os_w: Vec<f64> = steady.iter().map(|s| s.os_wifi_mbps).collect();
+    let st_os_e: Vec<f64> = steady.iter().map(|s| s.os_eth_mbps).collect();
+    let st_os_tot: Vec<f64> = steady.iter().map(|s| s.os_wifi_mbps + s.os_eth_mbps).collect();
     let st_os_imb: Vec<f64> = steady.iter().map(|s| s.os_abs_imbalance_mbps).collect();
+    let st_proxy_imb: Vec<f64> = steady.iter().map(|s| s.abs_imbalance_mbps).collect();
 
-    let steady_total_median_mbps = percentile(&st_tot, 0.50);
+    let steady_os_total_median_mbps = percentile(&st_os_tot, 0.50);
     let settle_sec = samples.iter().find_map(|s| {
-        if steady_total_median_mbps > 0.1
-            && (s.os_wifi_mbps + s.os_eth_mbps - steady_total_median_mbps).abs()
-                <= steady_total_median_mbps * 0.10
+        if steady_os_total_median_mbps > 0.1
+            && (s.os_wifi_mbps + s.os_eth_mbps - steady_os_total_median_mbps).abs()
+                <= steady_os_total_median_mbps * 0.10
         {
             Some(s.sec)
         } else {
@@ -860,7 +1036,9 @@ async fn run_single_trial(
 
     let spans_seen = seen_span_ids.len().saturating_sub(baseline_span_count);
     let total_verified = seen_span_ids.values().filter(|&&v| v).count();
-    let spans_ip_unicast_if_verified = total_verified.saturating_sub(baseline_span_count).min(spans_seen);
+    let spans_ip_unicast_if_verified = total_verified
+        .saturating_sub(baseline_span_count)
+        .min(spans_seen);
     let pinning_verified_pct = if spans_seen > 0 {
         (spans_ip_unicast_if_verified as f64 * 100.0) / spans_seen as f64
     } else {
@@ -872,11 +1050,17 @@ async fn run_single_trial(
         round,
         invalid,
         abort_reason,
-        duration_actual_secs,
+        active_window_secs,
+        drain_window_secs,
         idle_bg_wifi_rx_mbps,
         idle_bg_eth_rx_mbps,
         idle_bg_wifi_tx_mbps,
         idle_bg_eth_tx_mbps,
+        proxy_rx_bytes_total,
+        app_rx_bytes_total,
+        os_net_rx_bytes_total,
+        os_wifi_rx_bytes,
+        os_eth_rx_bytes,
         proxy_wifi_mbps,
         proxy_eth_mbps,
         proxy_total_mbps,
@@ -886,17 +1070,28 @@ async fn run_single_trial(
         os_net_total_rx_mbps,
         proxy_vs_os_diff_pct,
         app_vs_os_diff_pct,
+        proxy_vs_app_diff_pct,
         os_diff_warning: proxy_vs_os_diff_pct > 5.0,
-        steady_wifi_median_mbps: percentile(&st_wifi, 0.50),
-        steady_eth_median_mbps: percentile(&st_eth, 0.50),
-        steady_total_median_mbps,
-        steady_imbalance_median_mbps: percentile(&st_imb, 0.50),
-        steady_imbalance_p90_mbps: percentile(&st_imb, 0.90),
+        steady_os_wifi_median_mbps: percentile(&st_os_w, 0.50),
+        steady_os_eth_median_mbps: percentile(&st_os_e, 0.50),
+        steady_os_total_median_mbps,
         steady_os_imbalance_median_mbps: percentile(&st_os_imb, 0.50),
         steady_os_imbalance_p90_mbps: percentile(&st_os_imb, 0.90),
+        steady_proxy_imbalance_median_mbps: percentile(&st_proxy_imb, 0.50),
+        steady_proxy_imbalance_p90_mbps: percentile(&st_proxy_imb, 0.90),
         settle_sec,
-        wifi_flows_dispatched: end_tel.per_path_total_flows.get(&wifi.path_id).copied().unwrap_or(0).saturating_sub(base_wifi_flows),
-        eth_flows_dispatched: end_tel.per_path_total_flows.get(&eth.path_id).copied().unwrap_or(0).saturating_sub(base_eth_flows),
+        wifi_flows_dispatched: end_tel
+            .per_path_total_flows
+            .get(a_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(base_wifi_flows),
+        eth_flows_dispatched: end_tel
+            .per_path_total_flows
+            .get(b_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(base_eth_flows),
         wifi_max_inflight,
         eth_max_inflight,
         floor_guard_forced_total: end_tel.floor_guard_forced_total,
@@ -921,13 +1116,13 @@ fn write_mode_csv(path: &PathBuf, rows: &[SecondSample]) -> Result<(), String> {
     let mut f = File::create(path).map_err(|e| format!("create {:?}: {e}", path))?;
     writeln!(
         f,
-        "round,sec,wifi_mbps,eth_mbps,total_mbps,app_mbps,os_wifi_mbps,os_eth_mbps,os_wifi_tx_mbps,os_eth_tx_mbps,abs_imbalance_mbps,os_abs_imbalance_mbps,wifi_flows_total,eth_flows_total,wifi_inflight,eth_inflight,floor_guard_forced_total,floor_guard_explore_total,req_ok,req_fail,req_cancelled"
+        "round,sec,wifi_mbps,eth_mbps,total_mbps,app_mbps,os_wifi_mbps,os_eth_mbps,os_wifi_tx_mbps,os_eth_tx_mbps,abs_imbalance_mbps,os_abs_imbalance_mbps,wifi_ewma_mbps,eth_ewma_mbps,wifi_flows_total,eth_flows_total,wifi_inflight,eth_inflight,floor_guard_forced_total,floor_guard_explore_total,req_ok,req_fail,req_cancelled"
     )
     .map_err(|e| format!("write header: {e}"))?;
     for r in rows {
         writeln!(
             f,
-            "{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{}",
             r.round,
             r.sec,
             r.wifi_mbps,
@@ -940,6 +1135,8 @@ fn write_mode_csv(path: &PathBuf, rows: &[SecondSample]) -> Result<(), String> {
             r.os_eth_tx_mbps,
             r.abs_imbalance_mbps,
             r.os_abs_imbalance_mbps,
+            r.wifi_ewma_mbps,
+            r.eth_ewma_mbps,
             r.wifi_flows_total,
             r.eth_flows_total,
             r.wifi_inflight,
@@ -955,15 +1152,42 @@ fn write_mode_csv(path: &PathBuf, rows: &[SecondSample]) -> Result<(), String> {
     Ok(())
 }
 
+fn tagged_filename(stem: &str, ext: &str, tag: Option<&str>) -> String {
+    match tag {
+        Some(t) => format!("{stem}_{t}.{ext}"),
+        None => format!("{stem}.{ext}"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let cfg = parse_cli()?;
     create_dir_all(&cfg.output_dir).map_err(|e| format!("create_dir_all: {e}"))?;
 
-    let (wifi, eth) = discover_dual_adapters()?;
+    let adapters = discover_physical_adapters()?;
+    let needs_dual = cfg.modes.iter().any(|m| m.is_dual());
+    let needs_a = needs_dual || cfg.modes.contains(&TrialMode::SingleA);
+    let needs_b = needs_dual || cfg.modes.contains(&TrialMode::SingleB);
+
+    let adapter_a = adapters.first();
+    let adapter_b = adapters.get(1);
+
+    if needs_a && adapter_a.is_none() {
+        return Err("Missing primary physical adapter (Adapter A / Wi-Fi not Up with IPv4)".to_string());
+    }
+    if needs_b && adapter_b.is_none() {
+        let found_desc = adapter_a
+            .map(|a| format!("{} (ifIndex={}, {})", a.name, a.if_index, a.role_tag))
+            .unwrap_or_else(|| "none".to_string());
+        return Err(format!(
+            "Dual-adapter or single_b mode requested, but second physical adapter (Ethernet / USB tethering) is missing or disconnected. Active physical adapter(s) found: [{found_desc}]"
+        ));
+    }
+
     let mut reg = WanPathRegistry::new();
-    reg.insert_path_record(to_wan_record(&wifi));
-    reg.insert_path_record(to_wan_record(&eth));
+    for a in &adapters {
+        reg.insert_path_record(to_wan_record(a));
+    }
     let registry = Arc::new(Mutex::new(reg));
 
     let proxy_cfg = LocalProxyConfig {
@@ -981,53 +1205,81 @@ async fn main() -> Result<(), String> {
         .map_err(|e| format!("proxy start failed: {e}"))?;
     let proxy_addr = proxy.bound_addr().await;
 
-    // Pre-check: probe public IP via each adapter independently
-    set_registry_availability(&registry, &wifi.path_id, &eth.path_id, true, false).await;
-    let raw_ip_wifi = probe_public_ip(proxy_addr).await.unwrap_or_else(|e| format!("ERR({e})"));
-    set_registry_availability(&registry, &wifi.path_id, &eth.path_id, false, true).await;
-    let raw_ip_eth = probe_public_ip(proxy_addr).await.unwrap_or_else(|e| format!("ERR({e})"));
-    set_registry_availability(&registry, &wifi.path_id, &eth.path_id, true, true).await;
+    // Pre-check: verify internet reachability independently via each active physical adapter
+    let mut descriptors = Vec::new();
+    let mut raw_ips: Vec<Option<String>> = Vec::new();
+    for (idx, a) in adapters.iter().enumerate() {
+        let should_probe = (idx == 0 && needs_a) || (idx == 1 && needs_b) || adapters.len() >= 2;
+        if !should_probe {
+            continue;
+        }
+        set_registry_availability(&registry, &[a.path_id.as_str()]).await;
+        let probe = probe_public_ip(proxy_addr).await;
+        let (reachable, masked, raw_opt) = match probe {
+            Ok(ip) => (true, mask_public_ip(&ip), Some(ip)),
+            Err(_) => (false, "unreachable".to_string(), None),
+        };
+        raw_ips.push(raw_opt);
+        descriptors.push(AdapterDescriptor {
+            role: if idx == 0 {
+                format!("adapter_a ({})", a.role_tag)
+            } else {
+                format!("adapter_b ({})", a.role_tag)
+            },
+            interface_id: a.interface_id.clone(),
+            path_id: a.path_id.clone(),
+            name: a.name.clone(),
+            description: a.description.clone(),
+            kind: format!("{:?}", a.kind),
+            if_index: a.if_index,
+            local_ip: a.ipv4.to_string(),
+            gateway: a.gateway.map(|g| g.to_string()),
+            public_ip_masked: masked,
+            reachable,
+        });
+    }
 
-    let same_upstream = !raw_ip_wifi.starts_with("ERR(") && raw_ip_wifi == raw_ip_eth;
-    let masked_wifi_ip = mask_public_ip(&raw_ip_wifi);
-    let masked_eth_ip = mask_public_ip(&raw_ip_eth);
+    let same_upstream = match (raw_ips.first().and_then(|o| o.as_ref()), raw_ips.get(1).and_then(|o| o.as_ref())) {
+        (Some(ip_a), Some(ip_b)) => Some(ip_a == ip_b),
+        _ => None,
+    };
+    let topology_label = match (adapters.len(), same_upstream) {
+        (1, _) => "SINGLE_ADAPTER (plumbing/baseline only — dual-WAN not active)".to_string(),
+        (n, Some(true)) => format!("SHARED_UPSTREAM ({n} adapters, same public IP — same-NAT load balancing, NOT true bandwidth aggregation)"),
+        (n, Some(false)) => format!("INDEPENDENT_UPSTREAMS ({n} adapters, distinct public IPs)"),
+        (n, None) => format!("UNDETERMINED ({n} adapters, at least one adapter failed reachability probe)"),
+    };
     let commit_hash = git_short_head();
 
     println!("=== NM-08.A1 Mode A Policy Benchmark ===");
     println!(
-        "Commit: {} | Profile: {} ({} B) | Workers: {} | Duration: {}s | Rounds: {} | Idle: {}s",
+        "Commit: {} | Profile: {} ({} B) | Workers: {} | Duration: {}s | Rounds: {} | Idle: {}s | Tag: {}",
         commit_hash,
         cfg.profile.as_str(),
         cfg.profile.chunk_bytes(),
         cfg.workers,
         cfg.duration_secs,
         cfg.rounds,
-        cfg.idle_secs
+        cfg.idle_secs,
+        cfg.output_tag.as_deref().unwrap_or("<none>")
     );
-    println!(
-        "Adapter A (Wi-Fi): {} | ifIndex={} | local_ip={} | public_ip={}",
-        wifi.name, wifi.if_index, wifi.ipv4, masked_wifi_ip
-    );
-    println!(
-        "Adapter B (Eth):   {} | ifIndex={} | local_ip={} | public_ip={}",
-        eth.name, eth.if_index, eth.ipv4, masked_eth_ip
-    );
-    println!(
-        "Upstream topology: {}",
-        if same_upstream {
-            "SHARED UPSTREAM (same public IP — same-NAT load balancing, NOT true bandwidth aggregation)"
-        } else {
-            "INDEPENDENT UPSTREAMS (distinct public IPs)"
-        }
-    );
+    for d in &descriptors {
+        println!(
+            "  {} | {} | id={} | ifIndex={} | local_ip={} | public_ip={} | reachable={}",
+            d.role, d.name, d.interface_id, d.if_index, d.local_ip, d.public_ip_masked, d.reachable
+        );
+    }
+    println!("Topology: {topology_label}");
 
     let mut all_trials = Vec::new();
     let mut csv_by_mode: HashMap<TrialMode, Vec<SecondSample>> = HashMap::new();
+    let mut total_os_rx_bytes_all_trials = 0u64;
+    let mut total_app_rx_bytes_all_trials = 0u64;
 
     for round in 1..=cfg.rounds {
-        let offset = (round - 1) % TrialMode::ALL.len();
-        for idx in 0..TrialMode::ALL.len() {
-            let mode = TrialMode::ALL[(offset + idx) % TrialMode::ALL.len()];
+        let offset = (round - 1) % cfg.modes.len();
+        for idx in 0..cfg.modes.len() {
+            let mode = cfg.modes[(offset + idx) % cfg.modes.len()];
             println!(
                 "\n[Round {}/{}] Running mode={} ({}s active, {}s idle pre-check)...",
                 round,
@@ -1040,33 +1292,57 @@ async fn main() -> Result<(), String> {
                 &proxy,
                 proxy_addr,
                 &registry,
-                &wifi,
-                &eth,
+                adapter_a,
+                adapter_b,
                 mode,
                 round,
                 &cfg,
             )
             .await?;
 
+            total_os_rx_bytes_all_trials = total_os_rx_bytes_all_trials
+                .saturating_add(tr.os_wifi_rx_bytes)
+                .saturating_add(tr.os_eth_rx_bytes);
+            total_app_rx_bytes_all_trials =
+                total_app_rx_bytes_all_trials.saturating_add(tr.app_rx_bytes_total);
+
             println!(
-                "  -> proxy={:.2} Mbps (wifi={:.2}, eth={:.2}) | app={:.2} Mbps | os_net={:.2} Mbps (os_w={:.2}, os_e={:.2}, bg={:.2}) | proxy_vs_os_diff={:.1}%{} | flows=(w:{}, e:{}) | fg=(forced:{}, explore:{}) | ok={} fail={} (429:{}) cancel={} | pin={:.1}%{}",
-                tr.proxy_total_mbps,
-                tr.proxy_wifi_mbps,
-                tr.proxy_eth_mbps,
-                tr.app_payload_mbps,
+                "  -> OS_NET={:.2} Mbps (w={:.2}, e={:.2}, bg={:.2}) | APP={:.2} Mbps | PROXY={:.2} Mbps (w={:.2}, e={:.2})",
                 tr.os_net_total_rx_mbps,
                 tr.os_wifi_rx_mbps,
                 tr.os_eth_rx_mbps,
                 tr.idle_bg_wifi_rx_mbps + tr.idle_bg_eth_rx_mbps,
+                tr.app_payload_mbps,
+                tr.proxy_total_mbps,
+                tr.proxy_wifi_mbps,
+                tr.proxy_eth_mbps
+            );
+            println!(
+                "  -> Bytes: proxy={} B | app={} B | os_net={} B (raw_os_w={} B, raw_os_e={} B) | diffs: proxy_vs_os={:.2}%, app_vs_os={:.2}%, proxy_vs_app={:.2}%{}",
+                tr.proxy_rx_bytes_total,
+                tr.app_rx_bytes_total,
+                tr.os_net_rx_bytes_total,
+                tr.os_wifi_rx_bytes,
+                tr.os_eth_rx_bytes,
                 tr.proxy_vs_os_diff_pct,
-                if tr.os_diff_warning { " [DIAG_WARN >5%]" } else { "" },
+                tr.app_vs_os_diff_pct,
+                tr.proxy_vs_app_diff_pct,
+                if tr.os_diff_warning { " [DIAG_WARN >5%]" } else { "" }
+            );
+            println!(
+                "  -> Est. data used: {:.2} MiB (OS raw RX) | flows=(w:{}, e:{}) max_inflight=(w:{}, e:{}) | fg=(forced:{}, explore:{}) | ok={} fail=(429:{}, http_other:{}, conn:{}, inc:{}) cancel={} | pin={:.1}%{}",
+                (tr.os_wifi_rx_bytes + tr.os_eth_rx_bytes) as f64 / (1024.0 * 1024.0),
                 tr.wifi_flows_dispatched,
                 tr.eth_flows_dispatched,
+                tr.wifi_max_inflight,
+                tr.eth_max_inflight,
                 tr.floor_guard_forced_total,
                 tr.floor_guard_explore_total,
                 tr.req_ok,
-                tr.req_http_429 + tr.req_http_other + tr.req_conn_err + tr.req_incomplete,
                 tr.req_http_429,
+                tr.req_http_other,
+                tr.req_conn_err,
+                tr.req_incomplete,
                 tr.req_cancelled,
                 tr.pinning_verified_pct,
                 if tr.invalid { " [INVALID]" } else { "" }
@@ -1079,52 +1355,67 @@ async fn main() -> Result<(), String> {
 
     proxy.stop();
 
-    for mode in TrialMode::ALL {
-        let path = cfg.output_dir.join(format!("nm08_a1_bench_{}.csv", mode.slug()));
+    for &mode in &cfg.modes {
+        let fname = tagged_filename(
+            &format!("nm08_a1_bench_{}", mode.slug()),
+            "csv",
+            cfg.output_tag.as_deref(),
+        );
+        let path = cfg.output_dir.join(fname);
         let rows = csv_by_mode.get(&mode).map(|v| v.as_slice()).unwrap_or(&[]);
         write_mode_csv(&path, rows)?;
     }
 
-    // Dynamic baseline from measured single_a and single_b
+    // Dynamic baseline from measured single_a / single_b using OS net counters as primary source
     let single_a_vals: Vec<f64> = all_trials
         .iter()
         .filter(|t| t.mode == "single_a")
-        .map(|t| t.proxy_total_mbps)
+        .map(|t| t.os_net_total_rx_mbps)
         .collect();
     let single_b_vals: Vec<f64> = all_trials
         .iter()
         .filter(|t| t.mode == "single_b")
-        .map(|t| t.proxy_total_mbps)
+        .map(|t| t.os_net_total_rx_mbps)
         .collect();
     let best_single = percentile(&single_a_vals, 0.50).max(percentile(&single_b_vals, 0.50));
     let total_floor = best_single * 0.95;
 
-    println!("\n=== Summary (Dynamic Baseline: best_single={best_single:.2} Mbps, 95% floor={total_floor:.2} Mbps) ===");
+    let accounting_note = "Primary balance/imbalance source is Windows GetIfTable2 OS counters (os_wifi_mbps, os_eth_mbps, os_abs_imbalance_mbps), which update continuously. LocalProxyTelemetry.per_path_rx_bytes updates only at flow end (local_proxy.rs:1334,1590), so 1 Hz proxy deltas are bursty for large flows; >5% OS-vs-proxy delta is a diagnostic warning accounting for TCP/TLS/IP framing overhead and background traffic.".to_string();
+
+    println!("\n=== Summary (Primary: OS Net Counters | Dynamic best_single={best_single:.2} Mbps, 95% floor={total_floor:.2} Mbps) ===");
+    println!("Note: {accounting_note}");
     println!(
         "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
-        "Mode", "ProxyTot", "AppTot", "OsNetTot", "WifiMbps", "EthMbps", "OsImbP50", "ProxyVsOs%"
+        "Mode", "OsNetTot", "AppTot", "ProxyTot", "OsWifi", "OsEth", "OsImbP50", "ProxyVsOs%"
     );
-    for mode in TrialMode::ALL {
+    for &mode in &cfg.modes {
         let ts: Vec<&TrialResult> = all_trials.iter().filter(|t| t.mode == mode.slug()).collect();
-        let p_tot = percentile(&ts.iter().map(|t| t.proxy_total_mbps).collect::<Vec<_>>(), 0.50);
-        let a_tot = percentile(&ts.iter().map(|t| t.app_payload_mbps).collect::<Vec<_>>(), 0.50);
         let o_tot = percentile(&ts.iter().map(|t| t.os_net_total_rx_mbps).collect::<Vec<_>>(), 0.50);
-        let w_m = percentile(&ts.iter().map(|t| t.proxy_wifi_mbps).collect::<Vec<_>>(), 0.50);
-        let e_m = percentile(&ts.iter().map(|t| t.proxy_eth_mbps).collect::<Vec<_>>(), 0.50);
+        let a_tot = percentile(&ts.iter().map(|t| t.app_payload_mbps).collect::<Vec<_>>(), 0.50);
+        let p_tot = percentile(&ts.iter().map(|t| t.proxy_total_mbps).collect::<Vec<_>>(), 0.50);
+        let ow = percentile(&ts.iter().map(|t| t.os_wifi_rx_mbps).collect::<Vec<_>>(), 0.50);
+        let oe = percentile(&ts.iter().map(|t| t.os_eth_rx_mbps).collect::<Vec<_>>(), 0.50);
         let o_imb = percentile(&ts.iter().map(|t| t.steady_os_imbalance_median_mbps).collect::<Vec<_>>(), 0.50);
         let diff = percentile(&ts.iter().map(|t| t.proxy_vs_os_diff_pct).collect::<Vec<_>>(), 0.50);
         println!(
             "{:<22} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2} {:>9.1}%",
             mode.slug(),
-            p_tot,
-            a_tot,
             o_tot,
-            w_m,
-            e_m,
+            a_tot,
+            p_tot,
+            ow,
+            oe,
             o_imb,
             diff
         );
     }
+    println!(
+        "Total estimated data received across all trials: {:.2} MiB OS raw ({} B) | {:.2} MiB app payload ({} B)",
+        total_os_rx_bytes_all_trials as f64 / (1024.0 * 1024.0),
+        total_os_rx_bytes_all_trials,
+        total_app_rx_bytes_all_trials as f64 / (1024.0 * 1024.0),
+        total_app_rx_bytes_all_trials
+    );
 
     let summary = BenchmarkSummary {
         commit_hash,
@@ -1138,38 +1429,24 @@ async fn main() -> Result<(), String> {
         duration_secs: cfg.duration_secs,
         rounds: cfg.rounds,
         idle_secs: cfg.idle_secs,
-        adapters: vec![
-            AdapterDescriptor {
-                role: "wifi".to_string(),
-                path_id: wifi.path_id,
-                name: wifi.name,
-                description: wifi.description,
-                if_index: wifi.if_index,
-                local_ip: wifi.ipv4.to_string(),
-                gateway: wifi.gateway.map(|g| g.to_string()),
-                public_ip_masked: masked_wifi_ip,
-            },
-            AdapterDescriptor {
-                role: "ethernet".to_string(),
-                path_id: eth.path_id,
-                name: eth.name,
-                description: eth.description,
-                if_index: eth.if_index,
-                local_ip: eth.ipv4.to_string(),
-                gateway: eth.gateway.map(|g| g.to_string()),
-                public_ip_masked: masked_eth_ip,
-            },
-        ],
+        output_tag: cfg.output_tag.clone(),
+        modes_requested: cfg.modes.iter().map(|m| m.slug().to_string()).collect(),
+        accounting_note,
+        adapters: descriptors,
+        topology_label,
         same_upstream,
-        dynamic_best_single_mbps: best_single,
-        dynamic_total_floor_mbps: total_floor,
+        dynamic_best_single_os_mbps: best_single,
+        dynamic_total_floor_os_mbps: total_floor,
+        total_os_rx_bytes_all_trials,
+        total_app_rx_bytes_all_trials,
         trials: all_trials,
     };
 
-    let summary_path = cfg.output_dir.join("summary.json");
+    let summary_name = tagged_filename("summary", "json", cfg.output_tag.as_deref());
+    let summary_path = cfg.output_dir.join(summary_name);
     let json = serde_json::to_string_pretty(&summary).map_err(|e| format!("json serialize: {e}"))?;
     std::fs::write(&summary_path, json).map_err(|e| format!("write summary.json: {e}"))?;
-    println!("\nWrote CSVs and summary to {:?}", cfg.output_dir);
+    println!("Wrote CSVs and summary to {:?}", summary_path);
 
     Ok(())
 }

@@ -295,6 +295,8 @@ fn discover_physical_adapters() -> Result<Vec<LiveAdapter>, String> {
         }
 
         let is_usb_tether = desc_l.contains("remote ndis")
+            || desc_l.contains("rndis")
+            || name_l.contains("rndis")
             || desc_l.contains("internet sharing")
             || desc_l.contains("usb")
             || desc_l.contains("android")
@@ -596,6 +598,8 @@ struct BenchmarkSummary {
     same_upstream: Option<bool>,
     dynamic_best_single_os_mbps: f64,
     dynamic_total_floor_os_mbps: f64,
+    independent_sum_baseline_os_mbps: Option<f64>,
+    aggregation_efficiency_pct: Option<f64>,
     total_os_rx_bytes_all_trials: u64,
     total_app_rx_bytes_all_trials: u64,
     trials: Vec<TrialResult>,
@@ -1366,30 +1370,57 @@ async fn main() -> Result<(), String> {
         write_mode_csv(&path, rows)?;
     }
 
-    // Dynamic baseline from measured single_a / single_b using OS net counters as primary source
+    // Dynamic steady-state baseline from measured single_a / single_b (OS counters primary, excluding sec 0..=4)
     let single_a_vals: Vec<f64> = all_trials
         .iter()
         .filter(|t| t.mode == "single_a")
-        .map(|t| t.os_net_total_rx_mbps)
+        .map(|t| t.steady_os_total_median_mbps)
         .collect();
     let single_b_vals: Vec<f64> = all_trials
         .iter()
         .filter(|t| t.mode == "single_b")
-        .map(|t| t.os_net_total_rx_mbps)
+        .map(|t| t.steady_os_total_median_mbps)
         .collect();
-    let best_single = percentile(&single_a_vals, 0.50).max(percentile(&single_b_vals, 0.50));
+    let single_a_steady = percentile(&single_a_vals, 0.50);
+    let single_b_steady = percentile(&single_b_vals, 0.50);
+    let best_single = single_a_steady.max(single_b_steady);
     let total_floor = best_single * 0.95;
+
+    let independent_sum_baseline_os_mbps = if same_upstream == Some(false)
+        && single_a_steady > 0.1
+        && single_b_steady > 0.1
+    {
+        Some(single_a_steady + single_b_steady)
+    } else {
+        None
+    };
+    let best_dual_steady = all_trials
+        .iter()
+        .filter(|t| t.mode == "adaptive" || t.mode == "balanced_equal_share" || t.mode == "round_robin")
+        .map(|t| t.steady_os_total_median_mbps)
+        .fold(0.0_f64, f64::max);
+    let aggregation_efficiency_pct = independent_sum_baseline_os_mbps.and_then(|sum| {
+        if best_dual_steady > 0.0 && sum > 0.1 {
+            Some((best_dual_steady / sum) * 100.0)
+        } else {
+            None
+        }
+    });
 
     let accounting_note = "Primary balance/imbalance source is Windows GetIfTable2 OS counters (os_wifi_mbps, os_eth_mbps, os_abs_imbalance_mbps), which update continuously. LocalProxyTelemetry.per_path_rx_bytes updates only at flow end (local_proxy.rs:1334,1590), so 1 Hz proxy deltas are bursty for large flows; >5% OS-vs-proxy delta is a diagnostic warning accounting for TCP/TLS/IP framing overhead and background traffic.".to_string();
 
-    println!("\n=== Summary (Primary: OS Net Counters | Dynamic best_single={best_single:.2} Mbps, 95% floor={total_floor:.2} Mbps) ===");
+    println!("\n=== Summary (Primary: OS Steady-State Counters | Dynamic best_single={best_single:.2} Mbps, 95% floor={total_floor:.2} Mbps) ===");
+    if let (Some(sum), Some(eff)) = (independent_sum_baseline_os_mbps, aggregation_efficiency_pct) {
+        println!("Independent-link sum baseline: {sum:.2} Mbps | Best dual steady-state aggregation efficiency: {eff:.1}%");
+    }
     println!("Note: {accounting_note}");
     println!(
-        "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
-        "Mode", "OsNetTot", "AppTot", "ProxyTot", "OsWifi", "OsEth", "OsImbP50", "ProxyVsOs%"
+        "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
+        "Mode", "OsSteady", "OsNetTot", "AppTot", "ProxyTot", "OsWifi", "OsEth", "OsImbP50", "ProxyVsOs%"
     );
     for &mode in &cfg.modes {
         let ts: Vec<&TrialResult> = all_trials.iter().filter(|t| t.mode == mode.slug()).collect();
+        let o_st = percentile(&ts.iter().map(|t| t.steady_os_total_median_mbps).collect::<Vec<_>>(), 0.50);
         let o_tot = percentile(&ts.iter().map(|t| t.os_net_total_rx_mbps).collect::<Vec<_>>(), 0.50);
         let a_tot = percentile(&ts.iter().map(|t| t.app_payload_mbps).collect::<Vec<_>>(), 0.50);
         let p_tot = percentile(&ts.iter().map(|t| t.proxy_total_mbps).collect::<Vec<_>>(), 0.50);
@@ -1398,8 +1429,9 @@ async fn main() -> Result<(), String> {
         let o_imb = percentile(&ts.iter().map(|t| t.steady_os_imbalance_median_mbps).collect::<Vec<_>>(), 0.50);
         let diff = percentile(&ts.iter().map(|t| t.proxy_vs_os_diff_pct).collect::<Vec<_>>(), 0.50);
         println!(
-            "{:<22} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2} {:>9.1}%",
+            "{:<22} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2} {:>9.1}%",
             mode.slug(),
+            o_st,
             o_tot,
             a_tot,
             p_tot,
@@ -1437,6 +1469,8 @@ async fn main() -> Result<(), String> {
         same_upstream,
         dynamic_best_single_os_mbps: best_single,
         dynamic_total_floor_os_mbps: total_floor,
+        independent_sum_baseline_os_mbps,
+        aggregation_efficiency_pct,
         total_os_rx_bytes_all_trials,
         total_app_rx_bytes_all_trials,
         trials: all_trials,

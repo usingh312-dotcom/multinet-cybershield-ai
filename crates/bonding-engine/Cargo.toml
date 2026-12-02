@@ -6,11 +6,25 @@ edition.workspace = true
 [dependencies]
 async-trait.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 network-core.workspace = true
+interface-discovery.workspace = true
 tunnel-protocol.workspace = true
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+bonding-server = { path = "../../relay/bonding-server" }
+criterion = { version = "0.5", features = ["html_reports"] }
+interface-discovery = { path = "../interface-discovery" }
+time.workspace = true
+
+[[bench]]
+name = "scheduler_bench"
+harness = false

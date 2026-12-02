@@ -4,13 +4,38 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub mod connection;
+pub mod data_plane;
+pub mod local_proxy;
 pub mod path_manager;
+pub mod prober;
+pub mod reorder;
+pub mod route_safety;
 pub mod scheduler;
 pub mod socket;
+pub mod wan_registry;
+pub mod wintun;
 
+pub use connection::{
+    BondingSessionConfig, BondingSessionStatus, ConnectionManager, ConnectionState, FailoverEvent,
+    SchedulingStrategy,
+};
+pub use data_plane::{parse_and_validate_ip_packet, ClientDataPlane, DataPlaneTelemetry, FlowKey};
+pub use local_proxy::{
+    probe_wan_path_connectivity, BondingPolicy, FailoverRecord, FlowDiagnosticRecord,
+    FlowExecutionSpan, LocalProxyConfig, LocalProxyServer, LocalProxyTelemetry, PathFairState,
+    ProxySchedulingPolicy, WanConnectivityProbeResult, DEFAULT_PROXY_ADDR,
+};
 pub use path_manager::{PathConfig, PathHealth, PathId, PathManager, PathStats};
-pub use scheduler::{ScheduledPacket, SchedulerStats, WeightedPacketScheduler};
+pub use prober::{ProbeResult, WanProber};
+pub use reorder::{ReorderBuffer, ReorderConfig};
+pub use route_safety::{
+    DefaultRouteSnapshot, Ipv6RoutingPolicy, RouteGuard, RouteSafetyManager, RouteStateRecord,
+};
+pub use scheduler::{QosClass, ScheduledPacket, SchedulerStats, WeightedPacketScheduler};
 pub use socket::{BondedSocket, SocketError};
+pub use wan_registry::{WanPathId, WanPathRecord, WanPathRegistry, WanPolicy};
+pub use wintun::{MockTunDevice, TunError, VirtualTunDevice, WintunDevice};
 
 #[derive(Debug, Error)]
 pub enum BondingError {

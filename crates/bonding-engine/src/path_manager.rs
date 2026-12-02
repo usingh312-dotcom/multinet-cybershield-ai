@@ -12,7 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub type PathId = String;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PathHealth {
+    Connecting,
+    Authenticated,
+    Healthy,
+    #[serde(alias = "CONNECTED")]
     Connected,
     Degraded,
     Unhealthy,
@@ -21,7 +26,10 @@ pub enum PathHealth {
 
 impl PathHealth {
     pub fn usable(&self) -> bool {
-        matches!(self, PathHealth::Connected | PathHealth::Degraded)
+        matches!(
+            self,
+            PathHealth::Healthy | PathHealth::Connected | PathHealth::Degraded
+        )
     }
 }
 

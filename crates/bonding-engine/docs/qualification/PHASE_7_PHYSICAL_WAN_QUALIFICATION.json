@@ -1,0 +1,83 @@
+{
+  "timestamp_utc": "2026-11-30T14:57:36.0575698Z",
+  "target_os": "Windows 11 x64",
+  "adapter_count": 2,
+  "adapters": [
+    {
+      "name": "Ethernet 2",
+      "description": "Remote NDIS based Internet Sharing Device",
+      "interface_index": 15,
+      "ipv4": "10.49.195.146",
+      "gateway": "10.49.195.132",
+      "is_physical": true,
+      "status": "Up"
+    },
+    {
+      "name": "Wi-Fi",
+      "description": "Realtek RTL8822CE 802.11ac PCIe Adapter",
+      "interface_index": 10,
+      "ipv4": "192.168.1.20",
+      "gateway": "192.168.1.1",
+      "is_physical": true,
+      "status": "Up"
+    }
+  ],
+  "strict_socket_binding_verified": true,
+  "dual_wan_egress_verified": true,
+  "flows": [
+    {
+      "flow_id": 1,
+      "protocol": "SOCKS5",
+      "target": "1.1.1.1:80",
+      "selected_adapter_name": "Ethernet 2",
+      "selected_if_index": 15,
+      "local_source_ip": "10.49.195.146",
+      "success": true,
+      "bytes_sent": 53,
+      "bytes_received": 214,
+      "rtt_ms": 60.428999999999995
+    },
+    {
+      "flow_id": 2,
+      "protocol": "HTTP CONNECT",
+      "target": "1.1.1.1:80",
+      "selected_adapter_name": "Wi-Fi",
+      "selected_if_index": 10,
+      "local_source_ip": "192.168.1.20",
+      "success": true,
+      "bytes_sent": 102,
+      "bytes_received": 214,
+      "rtt_ms": 80.4776
+    },
+    {
+      "flow_id": 3,
+      "protocol": "SOCKS5",
+      "target": "1.1.1.1:80",
+      "selected_adapter_name": "Ethernet 2",
+      "selected_if_index": 15,
+      "local_source_ip": "10.49.195.146",
+      "success": true,
+      "bytes_sent": 53,
+      "bytes_received": 214,
+      "rtt_ms": 54.2346
+    },
+    {
+      "flow_id": 4,
+      "protocol": "HTTP CONNECT",
+      "target": "1.1.1.1:80",
+      "selected_adapter_name": "Wi-Fi",
+      "selected_if_index": 10,
+      "local_source_ip": "192.168.1.20",
+      "success": true,
+      "bytes_sent": 102,
+      "bytes_received": 214,
+      "rtt_ms": 64.9248
+    }
+  ],
+  "failover_samples_count": 20,
+  "p50_failover_latency_ms": 24.7504,
+  "p95_failover_latency_ms": 31.9977,
+  "p99_failover_latency_ms": 31.9977,
+  "zero_route_mutations_confirmed": true,
+  "qualification_result": "PASS"
+}

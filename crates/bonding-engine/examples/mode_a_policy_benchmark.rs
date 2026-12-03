@@ -111,6 +111,12 @@ impl TrialMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedUpstream {
+    Same,
+    Independent,
+}
+
 #[derive(Debug, Clone)]
 struct CliConfig {
     profile: Profile,
@@ -121,6 +127,7 @@ struct CliConfig {
     workers: usize,
     output_dir: PathBuf,
     output_tag: Option<String>,
+    expect_upstream: Option<ExpectedUpstream>,
     list_adapters: bool,
     show_help: bool,
 }
@@ -130,16 +137,17 @@ fn print_help() {
         "Usage: mode_a_policy_benchmark [OPTIONS]\n\
          \n\
          Options:\n\
-           --profile <small|large>     Workload chunk size (small=524288 B, large=4194304 B; default: small)\n\
-           --modes <csv>               Comma-separated modes: single_a,single_b,adaptive,balanced_equal_share,round_robin (default: all)\n\
-           --workers <n>               Concurrent HTTPS download workers (default: 8)\n\
-           --duration-secs <n>         Active seconds per trial (default: 30)\n\
-           --rounds <n>                Interleaved rounds (default: 3)\n\
-           --idle-secs <n>             Idle pre-check / inter-trial gap seconds (default: 10)\n\
-           --output-dir <path>         Output directory for CSVs and summary.json (default: benchmark-output)\n\
-           --output-tag <string>       Suffix tag appended to CSV and summary filenames\n\
-           --list-adapters             Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
-           --help, -h                  Show this help message and exit"
+           --profile <small|large>         Workload chunk size (small=524288 B, large=4194304 B; default: small)\n\
+           --modes <csv>                   Comma-separated modes: single_a,single_b,adaptive,balanced_equal_share,round_robin (default: all)\n\
+           --workers <n>                   Concurrent HTTPS download workers (default: 8)\n\
+           --duration-secs <n>             Active seconds per trial (default: 30)\n\
+           --rounds <n>                    Interleaved rounds (default: 3)\n\
+           --idle-secs <n>                 Idle pre-check / inter-trial gap seconds (default: 10)\n\
+           --output-dir <path>             Output directory for CSVs and summary.json (default: benchmark-output)\n\
+           --output-tag <string>           Suffix tag appended to CSV and summary filenames\n\
+           --expect-upstream <same|independent>  Abort before any trial if detected public-IP upstream contradicts expectation\n\
+           --list-adapters                 Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
+           --help, -h                      Show this help message and exit"
     );
 }
 
@@ -153,6 +161,7 @@ fn parse_cli() -> Result<CliConfig, String> {
         workers: 8,
         output_dir: PathBuf::from("benchmark-output"),
         output_tag: None,
+        expect_upstream: None,
         list_adapters: false,
         show_help: false,
     };
@@ -174,6 +183,19 @@ fn parse_cli() -> Result<CliConfig, String> {
             "--list-adapters" => {
                 cfg.list_adapters = true;
                 i += 1;
+            }
+            "--expect-upstream" => {
+                let v = next_val(i)?;
+                cfg.expect_upstream = Some(match v {
+                    "same" => ExpectedUpstream::Same,
+                    "independent" => ExpectedUpstream::Independent,
+                    other => {
+                        return Err(format!(
+                            "invalid --expect-upstream '{other}' (use same|independent)"
+                        ))
+                    }
+                });
+                i += 2;
             }
             "--profile" => {
                 let v = next_val(i)?;
@@ -668,6 +690,11 @@ struct TrialResult {
     steady_os_total_median_mbps: f64,
     steady_os_total_p05_mbps: f64,
     steady_os_total_p95_mbps: f64,
+    steady_os_wifi_share_pct: f64,
+    steady_os_eth_share_pct: f64,
+    rolling_5s_wifi_share_min_pct: f64,
+    rolling_5s_wifi_share_max_pct: f64,
+    share_in_band: bool,
     steady_os_imbalance_median_mbps: f64,
     steady_os_imbalance_p90_mbps: f64,
     steady_proxy_imbalance_median_mbps: f64,
@@ -1127,6 +1154,47 @@ async fn run_single_trial(
     let st_os_imb: Vec<f64> = steady.iter().map(|s| s.os_abs_imbalance_mbps).collect();
     let st_proxy_imb: Vec<f64> = steady.iter().map(|s| s.abs_imbalance_mbps).collect();
 
+    // Balance-share metrics over steady-state OS counters (sec >= 5):
+    // overall share per link, min/max Wi-Fi share over rolling 5-second windows,
+    // and share_in_band (overall 45..=55% and every 5 s rolling window 40..=60%).
+    let sum_st_w: f64 = st_os_w.iter().sum();
+    let sum_st_e: f64 = st_os_e.iter().sum();
+    let sum_st_tot = sum_st_w + sum_st_e;
+    let steady_os_wifi_share_pct = if sum_st_tot > 0.001 {
+        (sum_st_w / sum_st_tot) * 100.0
+    } else {
+        0.0
+    };
+    let steady_os_eth_share_pct = if sum_st_tot > 0.001 {
+        (sum_st_e / sum_st_tot) * 100.0
+    } else {
+        0.0
+    };
+    let mut roll_min = 100.0_f64;
+    let mut roll_max = 0.0_f64;
+    let mut roll_count = 0usize;
+    if steady.len() >= 5 {
+        for win in steady.windows(5) {
+            let ww: f64 = win.iter().map(|s| s.os_wifi_mbps).sum();
+            let we: f64 = win.iter().map(|s| s.os_eth_mbps).sum();
+            let wt = ww + we;
+            if wt > 0.001 {
+                let pct = (ww / wt) * 100.0;
+                roll_min = roll_min.min(pct);
+                roll_max = roll_max.max(pct);
+                roll_count += 1;
+            }
+        }
+    }
+    let (rolling_5s_wifi_share_min_pct, rolling_5s_wifi_share_max_pct) = if roll_count > 0 {
+        (roll_min, roll_max)
+    } else {
+        (steady_os_wifi_share_pct, steady_os_wifi_share_pct)
+    };
+    let share_in_band = (45.0..=55.0).contains(&steady_os_wifi_share_pct)
+        && (40.0..=60.0).contains(&rolling_5s_wifi_share_min_pct)
+        && (40.0..=60.0).contains(&rolling_5s_wifi_share_max_pct);
+
     let steady_os_total_median_mbps = percentile(&st_os_tot, 0.50);
     let settle_sec = samples.iter().find_map(|s| {
         if steady_os_total_median_mbps > 0.1
@@ -1197,6 +1265,11 @@ async fn run_single_trial(
         steady_os_total_median_mbps,
         steady_os_total_p05_mbps: percentile(&st_os_tot, 0.05),
         steady_os_total_p95_mbps: percentile(&st_os_tot, 0.95),
+        steady_os_wifi_share_pct,
+        steady_os_eth_share_pct,
+        rolling_5s_wifi_share_min_pct,
+        rolling_5s_wifi_share_max_pct,
+        share_in_band,
         steady_os_imbalance_median_mbps: percentile(&st_os_imb, 0.50),
         steady_os_imbalance_p90_mbps: percentile(&st_os_imb, 0.90),
         steady_proxy_imbalance_median_mbps: percentile(&st_proxy_imb, 0.50),
@@ -1399,6 +1472,25 @@ async fn main() -> Result<(), String> {
         );
     }
     println!("Topology: {topology_label}");
+
+    if let Some(expected) = cfg.expect_upstream {
+        match (expected, same_upstream) {
+            (ExpectedUpstream::Same, Some(true))
+            | (ExpectedUpstream::Independent, Some(false)) => {}
+            (ExpectedUpstream::Same, Some(false)) => {
+                proxy.stop();
+                return Err("ABORTED (--expect-upstream same): adapters reported distinct public IPs (independent upstreams)".to_string());
+            }
+            (ExpectedUpstream::Independent, Some(true)) => {
+                proxy.stop();
+                return Err("ABORTED (--expect-upstream independent): both adapters reported the same public IP (shared upstream)".to_string());
+            }
+            (_, None) => {
+                proxy.stop();
+                return Err("ABORTED (--expect-upstream): could not verify public IPs on both adapters before trials".to_string());
+            }
+        }
+    }
 
     let mut all_trials = Vec::new();
     let mut csv_by_mode: HashMap<TrialMode, Vec<SecondSample>> = HashMap::new();
@@ -1626,28 +1718,34 @@ async fn main() -> Result<(), String> {
     }
     println!("Note: {accounting_note}");
     println!(
-        "{:<22} {:>9} {:>8} {:>8} {:>9} {:>9} {:>9} {:>10} {:>10}",
-        "Mode", "OsSteady", "OsP05", "OsP95", "AppTot", "ProxyTot", "OsNetTot", "OsImbP50", "ProxyVsOs%"
+        "{:<22} {:>8} {:>7} {:>7} {:>8} {:>8} {:>9} {:>13} {:>7} {:>8} {:>9}",
+        "Mode", "OsSteady", "OsP05", "OsP95", "AppTot", "ProxyTot", "WifiSh%", "Roll5sMin..Max", "InBand", "ImbDiag", "ProxyVsOs"
     );
     for &mode in &cfg.modes {
         let ts: Vec<&TrialResult> = all_trials.iter().filter(|t| t.mode == mode.slug()).collect();
         let o_st = percentile(&ts.iter().map(|t| t.steady_os_total_median_mbps).collect::<Vec<_>>(), 0.50);
         let o_p05 = percentile(&ts.iter().map(|t| t.steady_os_total_p05_mbps).collect::<Vec<_>>(), 0.50);
         let o_p95 = percentile(&ts.iter().map(|t| t.steady_os_total_p95_mbps).collect::<Vec<_>>(), 0.50);
-        let o_tot = percentile(&ts.iter().map(|t| t.os_net_total_rx_mbps).collect::<Vec<_>>(), 0.50);
         let a_tot = percentile(&ts.iter().map(|t| t.app_payload_mbps).collect::<Vec<_>>(), 0.50);
         let p_tot = percentile(&ts.iter().map(|t| t.proxy_total_mbps).collect::<Vec<_>>(), 0.50);
+        let w_sh = percentile(&ts.iter().map(|t| t.steady_os_wifi_share_pct).collect::<Vec<_>>(), 0.50);
+        let r_min = ts.iter().map(|t| t.rolling_5s_wifi_share_min_pct).fold(100.0_f64, f64::min);
+        let r_max = ts.iter().map(|t| t.rolling_5s_wifi_share_max_pct).fold(0.0_f64, f64::max);
+        let in_band = !ts.is_empty() && ts.iter().all(|t| t.share_in_band);
         let o_imb = percentile(&ts.iter().map(|t| t.steady_os_imbalance_median_mbps).collect::<Vec<_>>(), 0.50);
         let diff = percentile(&ts.iter().map(|t| t.proxy_vs_os_diff_pct).collect::<Vec<_>>(), 0.50);
         println!(
-            "{:<22} {:>9.2} {:>8.2} {:>8.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2} {:>9.1}%",
+            "{:<22} {:>8.2} {:>7.2} {:>7.2} {:>8.2} {:>8.2} {:>8.1}% {:>5.1}-{:<6.1}% {:>7} {:>8.2} {:>8.1}%",
             mode.slug(),
             o_st,
             o_p05,
             o_p95,
             a_tot,
             p_tot,
-            o_tot,
+            w_sh,
+            r_min,
+            r_max,
+            if mode.is_dual() { if in_band { "PASS" } else { "FAIL" } } else { "-" },
             o_imb,
             diff
         );

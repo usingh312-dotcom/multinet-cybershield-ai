@@ -128,6 +128,7 @@ struct CliConfig {
     output_dir: PathBuf,
     output_tag: Option<String>,
     expect_upstream: Option<ExpectedUpstream>,
+    max_adapter_b_mib: u64,
     list_adapters: bool,
     show_help: bool,
 }
@@ -146,6 +147,7 @@ fn print_help() {
            --output-dir <path>             Output directory for CSVs and summary.json (default: benchmark-output)\n\
            --output-tag <string>           Suffix tag appended to CSV and summary filenames\n\
            --expect-upstream <same|independent>  Abort before any trial if detected public-IP upstream contradicts expectation\n\
+           --max-adapter-b-mib <n>         Abort session cleanly (saving partial results) if Adapter B RX exceeds N MiB (default: 600)\n\
            --list-adapters                 Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
            --help, -h                      Show this help message and exit"
     );
@@ -162,6 +164,7 @@ fn parse_cli() -> Result<CliConfig, String> {
         output_dir: PathBuf::from("benchmark-output"),
         output_tag: None,
         expect_upstream: None,
+        max_adapter_b_mib: 600,
         list_adapters: false,
         show_help: false,
     };
@@ -183,6 +186,12 @@ fn parse_cli() -> Result<CliConfig, String> {
             "--list-adapters" => {
                 cfg.list_adapters = true;
                 i += 1;
+            }
+            "--max-adapter-b-mib" => {
+                cfg.max_adapter_b_mib = next_val(i)?
+                    .parse()
+                    .map_err(|e| format!("invalid --max-adapter-b-mib: {e}"))?;
+                i += 2;
             }
             "--expect-upstream" => {
                 let v = next_val(i)?;
@@ -743,6 +752,9 @@ struct BenchmarkSummary {
     single_a_drift_pct: Option<f64>,
     single_b_drift_pct: Option<f64>,
     baseline_status: String,
+    max_adapter_b_mib: u64,
+    total_adapter_b_os_rx_bytes: u64,
+    adapter_b_cap_exceeded: bool,
     total_os_rx_bytes_all_trials: u64,
     total_app_rx_bytes_all_trials: u64,
     trials: Vec<TrialResult>,
@@ -1496,8 +1508,11 @@ async fn main() -> Result<(), String> {
     let mut csv_by_mode: HashMap<TrialMode, Vec<SecondSample>> = HashMap::new();
     let mut total_os_rx_bytes_all_trials = 0u64;
     let mut total_app_rx_bytes_all_trials = 0u64;
+    let mut total_adapter_b_os_rx_bytes = 0u64;
+    let max_adapter_b_bytes = cfg.max_adapter_b_mib.saturating_mul(1024 * 1024);
+    let mut adapter_b_cap_exceeded = false;
 
-    for round in 1..=cfg.rounds {
+    'rounds: for round in 1..=cfg.rounds {
         let offset = (round - 1) % cfg.modes.len();
         for idx in 0..cfg.modes.len() {
             let mode = cfg.modes[(offset + idx) % cfg.modes.len()];
@@ -1526,6 +1541,9 @@ async fn main() -> Result<(), String> {
                 .saturating_add(tr.os_eth_rx_bytes);
             total_app_rx_bytes_all_trials =
                 total_app_rx_bytes_all_trials.saturating_add(tr.app_rx_bytes_total);
+            total_adapter_b_os_rx_bytes =
+                total_adapter_b_os_rx_bytes.saturating_add(tr.os_eth_rx_bytes);
+            let adapter_b_cum_mib = total_adapter_b_os_rx_bytes as f64 / (1024.0 * 1024.0);
 
             println!(
                 "  -> OS_NET={:.2} Mbps (w={:.2}, e={:.2}, bg={:.2}) | APP={:.2} Mbps | PROXY={:.2} Mbps (w={:.2}, e={:.2})",
@@ -1551,8 +1569,10 @@ async fn main() -> Result<(), String> {
                 if tr.os_diff_warning { " [DIAG_WARN >5%]" } else { "" }
             );
             println!(
-                "  -> Est. data used: {:.2} MiB (OS raw RX) | flows=(w:{}, e:{}) max_inflight=(w:{}, e:{}) | fg=(forced:{}, explore:{}) | ok={} fail=(429:{}, http_other:{}, conn:{}, inc:{}) cancel={} | pin={:.1}%{}",
+                "  -> Est. data used: {:.2} MiB (OS raw RX) | Adapter B cumulative: {:.2} / {} MiB | flows=(w:{}, e:{}) max_inflight=(w:{}, e:{}) | fg=(forced:{}, explore:{}) | ok={} fail=(429:{}, http_other:{}, conn:{}, inc:{}) cancel={} | pin={:.1}%{}",
                 (tr.os_wifi_rx_bytes + tr.os_eth_rx_bytes) as f64 / (1024.0 * 1024.0),
+                adapter_b_cum_mib,
+                cfg.max_adapter_b_mib,
                 tr.wifi_flows_dispatched,
                 tr.eth_flows_dispatched,
                 tr.wifi_max_inflight,
@@ -1571,6 +1591,15 @@ async fn main() -> Result<(), String> {
 
             csv_by_mode.entry(mode).or_default().extend(rows);
             all_trials.push(tr);
+
+            if total_adapter_b_os_rx_bytes > max_adapter_b_bytes {
+                adapter_b_cap_exceeded = true;
+                println!(
+                    "  !! ADAPTER B DATA CAP EXCEEDED ({:.2} MiB > {} MiB): aborting remaining trials cleanly and saving partial results.",
+                    adapter_b_cum_mib, cfg.max_adapter_b_mib
+                );
+                break 'rounds;
+            }
         }
     }
 
@@ -1578,7 +1607,7 @@ async fn main() -> Result<(), String> {
     // so link drift across the session can be quantified (>15% marks dual results "unstable baseline").
     let mut bookend_a_steady: Option<f64> = None;
     let mut bookend_b_steady: Option<f64> = None;
-    if needs_dual {
+    if needs_dual && !adapter_b_cap_exceeded {
         for bm in [TrialMode::SingleA, TrialMode::SingleB] {
             if !cfg.modes.contains(&bm) {
                 continue;
@@ -1605,6 +1634,9 @@ async fn main() -> Result<(), String> {
                 .saturating_add(tr.os_eth_rx_bytes);
             total_app_rx_bytes_all_trials =
                 total_app_rx_bytes_all_trials.saturating_add(tr.app_rx_bytes_total);
+            total_adapter_b_os_rx_bytes =
+                total_adapter_b_os_rx_bytes.saturating_add(tr.os_eth_rx_bytes);
+            let adapter_b_cum_mib = total_adapter_b_os_rx_bytes as f64 / (1024.0 * 1024.0);
             if bm == TrialMode::SingleA {
                 bookend_a_steady = Some(tr.steady_os_total_median_mbps);
             } else {
@@ -1612,15 +1644,25 @@ async fn main() -> Result<(), String> {
             }
             tr.mode = format!("{}_bookend", bm.slug());
             println!(
-                "  -> Bookend {}: OS_STEADY={:.2} Mbps (p05={:.2}, p95={:.2}) | APP={:.2} Mbps",
+                "  -> Bookend {}: OS_STEADY={:.2} Mbps (p05={:.2}, p95={:.2}) | APP={:.2} Mbps | Adapter B cumulative: {:.2} / {} MiB",
                 bm.slug(),
                 tr.steady_os_total_median_mbps,
                 tr.steady_os_total_p05_mbps,
                 tr.steady_os_total_p95_mbps,
-                tr.app_payload_mbps
+                tr.app_payload_mbps,
+                adapter_b_cum_mib,
+                cfg.max_adapter_b_mib
             );
             csv_by_mode.entry(bm).or_default().extend(rows);
             all_trials.push(tr);
+            if total_adapter_b_os_rx_bytes > max_adapter_b_bytes {
+                adapter_b_cap_exceeded = true;
+                println!(
+                    "  !! ADAPTER B DATA CAP EXCEEDED ({:.2} MiB > {} MiB): stopping bookends and saving partial results.",
+                    adapter_b_cum_mib, cfg.max_adapter_b_mib
+                );
+                break;
+            }
         }
     }
 
@@ -1751,9 +1793,13 @@ async fn main() -> Result<(), String> {
         );
     }
     println!(
-        "Total estimated data received across all trials: {:.2} MiB OS raw ({} B) | {:.2} MiB app payload ({} B)",
+        "Total estimated data received across all trials: {:.2} MiB OS raw ({} B) | Adapter B: {:.2} MiB ({} B, cap {} MiB, exceeded={}) | {:.2} MiB app payload ({} B)",
         total_os_rx_bytes_all_trials as f64 / (1024.0 * 1024.0),
         total_os_rx_bytes_all_trials,
+        total_adapter_b_os_rx_bytes as f64 / (1024.0 * 1024.0),
+        total_adapter_b_os_rx_bytes,
+        cfg.max_adapter_b_mib,
+        adapter_b_cap_exceeded,
         total_app_rx_bytes_all_trials as f64 / (1024.0 * 1024.0),
         total_app_rx_bytes_all_trials
     );
@@ -1784,6 +1830,9 @@ async fn main() -> Result<(), String> {
         single_a_drift_pct,
         single_b_drift_pct,
         baseline_status,
+        max_adapter_b_mib: cfg.max_adapter_b_mib,
+        total_adapter_b_os_rx_bytes,
+        adapter_b_cap_exceeded,
         total_os_rx_bytes_all_trials,
         total_app_rx_bytes_all_trials,
         trials: all_trials,

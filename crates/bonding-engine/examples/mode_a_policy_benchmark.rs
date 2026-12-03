@@ -121,6 +121,26 @@ struct CliConfig {
     workers: usize,
     output_dir: PathBuf,
     output_tag: Option<String>,
+    list_adapters: bool,
+    show_help: bool,
+}
+
+fn print_help() {
+    println!(
+        "Usage: mode_a_policy_benchmark [OPTIONS]\n\
+         \n\
+         Options:\n\
+           --profile <small|large>     Workload chunk size (small=524288 B, large=4194304 B; default: small)\n\
+           --modes <csv>               Comma-separated modes: single_a,single_b,adaptive,balanced_equal_share,round_robin (default: all)\n\
+           --workers <n>               Concurrent HTTPS download workers (default: 8)\n\
+           --duration-secs <n>         Active seconds per trial (default: 30)\n\
+           --rounds <n>                Interleaved rounds (default: 3)\n\
+           --idle-secs <n>             Idle pre-check / inter-trial gap seconds (default: 10)\n\
+           --output-dir <path>         Output directory for CSVs and summary.json (default: benchmark-output)\n\
+           --output-tag <string>       Suffix tag appended to CSV and summary filenames\n\
+           --list-adapters             Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
+           --help, -h                  Show this help message and exit"
+    );
 }
 
 fn parse_cli() -> Result<CliConfig, String> {
@@ -133,6 +153,8 @@ fn parse_cli() -> Result<CliConfig, String> {
         workers: 8,
         output_dir: PathBuf::from("benchmark-output"),
         output_tag: None,
+        list_adapters: false,
+        show_help: false,
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -145,6 +167,14 @@ fn parse_cli() -> Result<CliConfig, String> {
                 .ok_or_else(|| format!("missing value for {key}"))
         };
         match key {
+            "--help" | "-h" => {
+                cfg.show_help = true;
+                return Ok(cfg);
+            }
+            "--list-adapters" => {
+                cfg.list_adapters = true;
+                i += 1;
+            }
             "--profile" => {
                 let v = next_val(i)?;
                 cfg.profile = match v {
@@ -348,6 +378,86 @@ fn discover_physical_adapters() -> Result<Vec<LiveAdapter>, String> {
     });
 
     Ok(adapters)
+}
+
+/// Prints all OS network interfaces with INCLUDED / EXCLUDED status, exact reason, and masked IPv4.
+fn list_all_adapters_diagnostic() -> Result<(), String> {
+    let ifaces = discover_interfaces().map_err(|e| format!("discover_interfaces failed: {e}"))?;
+    println!("=== Discovered OS Network Interfaces ({}) ===", ifaces.len());
+    for iface in ifaces {
+        let name_l = iface.name.to_lowercase();
+        let desc_l = iface.description.to_lowercase();
+        let first_v4 = iface.addresses.iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(*v4),
+            _ => None,
+        });
+        let masked_ip = first_v4
+            .map(|ip| mask_public_ip(&ip.to_string()))
+            .unwrap_or_else(|| "none".to_string());
+
+        let (status, reason) = if !iface.is_up || iface.operational_status != OperationalStatus::Up
+        {
+            (
+                "EXCLUDED",
+                format!("not operational (is_up={}, status={:?})", iface.is_up, iface.operational_status),
+            )
+        } else if first_v4.is_none() {
+            ("EXCLUDED", "no non-loopback/non-link-local IPv4".to_string())
+        } else if matches!(iface.kind, InterfaceKind::Loopback | InterfaceKind::Virtual)
+            || desc_l.contains("virtual")
+            || desc_l.contains("vmware")
+            || desc_l.contains("hyper-v")
+            || desc_l.contains("wintun")
+            || desc_l.contains("wireguard")
+            || desc_l.contains("tailscale")
+            || desc_l.contains("zerotier")
+            || desc_l.contains("tap-")
+            || desc_l.contains("openvpn")
+            || desc_l.contains("vpn")
+            || desc_l.contains("loopback")
+            || desc_l.contains("bluetooth")
+            || name_l.contains("vethernet")
+            || name_l.contains("wsl")
+        {
+            ("EXCLUDED", "virtual/loopback/VPN/Bluetooth adapter".to_string())
+        } else {
+            let is_usb_tether = desc_l.contains("remote ndis")
+                || desc_l.contains("rndis")
+                || name_l.contains("rndis")
+                || desc_l.contains("internet sharing")
+                || desc_l.contains("usb")
+                || desc_l.contains("android")
+                || desc_l.contains("apple mobile");
+            let is_wifi = iface.kind == InterfaceKind::Wifi
+                || name_l.contains("wi-fi")
+                || name_l.contains("wifi")
+                || desc_l.contains("wireless")
+                || desc_l.contains("802.11");
+            let is_eth = iface.kind == InterfaceKind::Ethernet
+                || is_usb_tether
+                || name_l.contains("ethernet");
+            if is_wifi {
+                ("INCLUDED", "physical Wi-Fi adapter".to_string())
+            } else if is_usb_tether {
+                ("INCLUDED", "physical USB/RNDIS tethering adapter".to_string())
+            } else if is_eth {
+                ("INCLUDED", "physical Ethernet adapter".to_string())
+            } else {
+                ("EXCLUDED", format!("unsupported interface kind {:?}", iface.kind))
+            }
+        };
+
+        println!(
+            "  [{status}] ifIndex={:<3} | name={:<28} | ip={:<15} | id={} | desc={} | reason={}",
+            iface.interface_index,
+            iface.name,
+            masked_ip,
+            if iface.id.is_empty() { "-" } else { &iface.id },
+            iface.description,
+            reason
+        );
+    }
+    Ok(())
 }
 
 fn to_wan_record(a: &LiveAdapter) -> WanPathRecord {
@@ -556,6 +666,8 @@ struct TrialResult {
     steady_os_wifi_median_mbps: f64,
     steady_os_eth_median_mbps: f64,
     steady_os_total_median_mbps: f64,
+    steady_os_total_p05_mbps: f64,
+    steady_os_total_p95_mbps: f64,
     steady_os_imbalance_median_mbps: f64,
     steady_os_imbalance_p90_mbps: f64,
     steady_proxy_imbalance_median_mbps: f64,
@@ -598,8 +710,12 @@ struct BenchmarkSummary {
     same_upstream: Option<bool>,
     dynamic_best_single_os_mbps: f64,
     dynamic_total_floor_os_mbps: f64,
+    aggregation_efficiency_definition: String,
     independent_sum_baseline_os_mbps: Option<f64>,
     aggregation_efficiency_pct: Option<f64>,
+    single_a_drift_pct: Option<f64>,
+    single_b_drift_pct: Option<f64>,
+    baseline_status: String,
     total_os_rx_bytes_all_trials: u64,
     total_app_rx_bytes_all_trials: u64,
     trials: Vec<TrialResult>,
@@ -1079,6 +1195,8 @@ async fn run_single_trial(
         steady_os_wifi_median_mbps: percentile(&st_os_w, 0.50),
         steady_os_eth_median_mbps: percentile(&st_os_e, 0.50),
         steady_os_total_median_mbps,
+        steady_os_total_p05_mbps: percentile(&st_os_tot, 0.05),
+        steady_os_total_p95_mbps: percentile(&st_os_tot, 0.95),
         steady_os_imbalance_median_mbps: percentile(&st_os_imb, 0.50),
         steady_os_imbalance_p90_mbps: percentile(&st_os_imb, 0.90),
         steady_proxy_imbalance_median_mbps: percentile(&st_proxy_imb, 0.50),
@@ -1166,6 +1284,13 @@ fn tagged_filename(stem: &str, ext: &str, tag: Option<&str>) -> String {
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let cfg = parse_cli()?;
+    if cfg.show_help {
+        print_help();
+        return Ok(());
+    }
+    if cfg.list_adapters {
+        return list_all_adapters_diagnostic();
+    }
     create_dir_all(&cfg.output_dir).map_err(|e| format!("create_dir_all: {e}"))?;
 
     let adapters = discover_physical_adapters()?;
@@ -1357,6 +1482,56 @@ async fn main() -> Result<(), String> {
         }
     }
 
+    // Bookend closing baselines when both dual modes and single_a/single_b were requested,
+    // so link drift across the session can be quantified (>15% marks dual results "unstable baseline").
+    let mut bookend_a_steady: Option<f64> = None;
+    let mut bookend_b_steady: Option<f64> = None;
+    if needs_dual {
+        for bm in [TrialMode::SingleA, TrialMode::SingleB] {
+            if !cfg.modes.contains(&bm) {
+                continue;
+            }
+            println!(
+                "\n[Bookend] Repeating {} baseline at end of session ({}s active, {}s idle pre-check)...",
+                bm.slug(),
+                cfg.duration_secs,
+                cfg.idle_secs.max(2)
+            );
+            let (mut tr, rows) = run_single_trial(
+                &proxy,
+                proxy_addr,
+                &registry,
+                adapter_a,
+                adapter_b,
+                bm,
+                cfg.rounds + 1,
+                &cfg,
+            )
+            .await?;
+            total_os_rx_bytes_all_trials = total_os_rx_bytes_all_trials
+                .saturating_add(tr.os_wifi_rx_bytes)
+                .saturating_add(tr.os_eth_rx_bytes);
+            total_app_rx_bytes_all_trials =
+                total_app_rx_bytes_all_trials.saturating_add(tr.app_rx_bytes_total);
+            if bm == TrialMode::SingleA {
+                bookend_a_steady = Some(tr.steady_os_total_median_mbps);
+            } else {
+                bookend_b_steady = Some(tr.steady_os_total_median_mbps);
+            }
+            tr.mode = format!("{}_bookend", bm.slug());
+            println!(
+                "  -> Bookend {}: OS_STEADY={:.2} Mbps (p05={:.2}, p95={:.2}) | APP={:.2} Mbps",
+                bm.slug(),
+                tr.steady_os_total_median_mbps,
+                tr.steady_os_total_p05_mbps,
+                tr.steady_os_total_p95_mbps,
+                tr.app_payload_mbps
+            );
+            csv_by_mode.entry(bm).or_default().extend(rows);
+            all_trials.push(tr);
+        }
+    }
+
     proxy.stop();
 
     for &mode in &cfg.modes {
@@ -1386,6 +1561,33 @@ async fn main() -> Result<(), String> {
     let best_single = single_a_steady.max(single_b_steady);
     let total_floor = best_single * 0.95;
 
+    let single_a_drift_pct = bookend_a_steady.and_then(|end_val| {
+        if single_a_steady > 0.1 {
+            Some(((end_val - single_a_steady).abs() / single_a_steady) * 100.0)
+        } else {
+            None
+        }
+    });
+    let single_b_drift_pct = bookend_b_steady.and_then(|end_val| {
+        if single_b_steady > 0.1 {
+            Some(((end_val - single_b_steady).abs() / single_b_steady) * 100.0)
+        } else {
+            None
+        }
+    });
+    let max_drift = single_a_drift_pct
+        .unwrap_or(0.0)
+        .max(single_b_drift_pct.unwrap_or(0.0));
+    let baseline_status = if !needs_dual {
+        "single_adapter_only".to_string()
+    } else if max_drift > 15.0 {
+        "unstable baseline".to_string()
+    } else {
+        "stable".to_string()
+    };
+
+    let aggregation_efficiency_definition =
+        "combined_steady_os_mbps / (single_a_steady_os_mbps + single_b_steady_os_mbps) * 100 (same-session baselines)".to_string();
     let independent_sum_baseline_os_mbps = if same_upstream == Some(false)
         && single_a_steady > 0.1
         && single_b_steady > 0.1
@@ -1409,34 +1611,43 @@ async fn main() -> Result<(), String> {
 
     let accounting_note = "Primary balance/imbalance source is Windows GetIfTable2 OS counters (os_wifi_mbps, os_eth_mbps, os_abs_imbalance_mbps), which update continuously. LocalProxyTelemetry.per_path_rx_bytes updates only at flow end (local_proxy.rs:1334,1590), so 1 Hz proxy deltas are bursty for large flows; >5% OS-vs-proxy delta is a diagnostic warning accounting for TCP/TLS/IP framing overhead and background traffic.".to_string();
 
-    println!("\n=== Summary (Primary: OS Steady-State Counters | Dynamic best_single={best_single:.2} Mbps, 95% floor={total_floor:.2} Mbps) ===");
+    println!("\n=== Summary (Primary: OS Steady-State Counters | Dynamic best_single={best_single:.2} Mbps, 95% floor={total_floor:.2} Mbps | baseline={baseline_status}) ===");
+    println!("Aggregation efficiency formula: {aggregation_efficiency_definition}");
     if let (Some(sum), Some(eff)) = (independent_sum_baseline_os_mbps, aggregation_efficiency_pct) {
         println!("Independent-link sum baseline: {sum:.2} Mbps | Best dual steady-state aggregation efficiency: {eff:.1}%");
     }
+    if single_a_drift_pct.is_some() || single_b_drift_pct.is_some() {
+        println!(
+            "Bookend baseline drift: single_a={:?}%, single_b={:?}% (threshold <= 15% -> {})",
+            single_a_drift_pct.map(|v| format!("{v:.1}")),
+            single_b_drift_pct.map(|v| format!("{v:.1}")),
+            baseline_status
+        );
+    }
     println!("Note: {accounting_note}");
     println!(
-        "{:<22} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
-        "Mode", "OsSteady", "OsNetTot", "AppTot", "ProxyTot", "OsWifi", "OsEth", "OsImbP50", "ProxyVsOs%"
+        "{:<22} {:>9} {:>8} {:>8} {:>9} {:>9} {:>9} {:>10} {:>10}",
+        "Mode", "OsSteady", "OsP05", "OsP95", "AppTot", "ProxyTot", "OsNetTot", "OsImbP50", "ProxyVsOs%"
     );
     for &mode in &cfg.modes {
         let ts: Vec<&TrialResult> = all_trials.iter().filter(|t| t.mode == mode.slug()).collect();
         let o_st = percentile(&ts.iter().map(|t| t.steady_os_total_median_mbps).collect::<Vec<_>>(), 0.50);
+        let o_p05 = percentile(&ts.iter().map(|t| t.steady_os_total_p05_mbps).collect::<Vec<_>>(), 0.50);
+        let o_p95 = percentile(&ts.iter().map(|t| t.steady_os_total_p95_mbps).collect::<Vec<_>>(), 0.50);
         let o_tot = percentile(&ts.iter().map(|t| t.os_net_total_rx_mbps).collect::<Vec<_>>(), 0.50);
         let a_tot = percentile(&ts.iter().map(|t| t.app_payload_mbps).collect::<Vec<_>>(), 0.50);
         let p_tot = percentile(&ts.iter().map(|t| t.proxy_total_mbps).collect::<Vec<_>>(), 0.50);
-        let ow = percentile(&ts.iter().map(|t| t.os_wifi_rx_mbps).collect::<Vec<_>>(), 0.50);
-        let oe = percentile(&ts.iter().map(|t| t.os_eth_rx_mbps).collect::<Vec<_>>(), 0.50);
         let o_imb = percentile(&ts.iter().map(|t| t.steady_os_imbalance_median_mbps).collect::<Vec<_>>(), 0.50);
         let diff = percentile(&ts.iter().map(|t| t.proxy_vs_os_diff_pct).collect::<Vec<_>>(), 0.50);
         println!(
-            "{:<22} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2} {:>9.1}%",
+            "{:<22} {:>9.2} {:>8.2} {:>8.2} {:>9.2} {:>9.2} {:>9.2} {:>10.2} {:>9.1}%",
             mode.slug(),
             o_st,
-            o_tot,
+            o_p05,
+            o_p95,
             a_tot,
             p_tot,
-            ow,
-            oe,
+            o_tot,
             o_imb,
             diff
         );
@@ -1469,8 +1680,12 @@ async fn main() -> Result<(), String> {
         same_upstream,
         dynamic_best_single_os_mbps: best_single,
         dynamic_total_floor_os_mbps: total_floor,
+        aggregation_efficiency_definition,
         independent_sum_baseline_os_mbps,
         aggregation_efficiency_pct,
+        single_a_drift_pct,
+        single_b_drift_pct,
+        baseline_status,
         total_os_rx_bytes_all_trials,
         total_app_rx_bytes_all_trials,
         trials: all_trials,

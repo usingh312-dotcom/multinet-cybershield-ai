@@ -161,6 +161,7 @@ struct CliConfig {
     output_tag: Option<String>,
     expect_upstream: Option<ExpectedUpstream>,
     max_adapter_b_mib: u64,
+    prior_adapter_b_mib: f64,
     list_adapters: bool,
     show_help: bool,
 }
@@ -201,7 +202,8 @@ fn parse_cli() -> Result<CliConfig, String> {
         output_dir: default_bench_results_dir(),
         output_tag: None,
         expect_upstream: None,
-        max_adapter_b_mib: 600,
+        max_adapter_b_mib: 2400,
+        prior_adapter_b_mib: 0.0,
         list_adapters: false,
         show_help: false,
     };
@@ -228,6 +230,12 @@ fn parse_cli() -> Result<CliConfig, String> {
                 cfg.max_adapter_b_mib = next_val(i)?
                     .parse()
                     .map_err(|e| format!("invalid --max-adapter-b-mib: {e}"))?;
+                i += 2;
+            }
+            "--prior-adapter-b-mib" => {
+                cfg.prior_adapter_b_mib = next_val(i)?
+                    .parse()
+                    .map_err(|e| format!("invalid --prior-adapter-b-mib: {e}"))?;
                 i += 2;
             }
             "--expect-upstream" => {
@@ -658,8 +666,8 @@ fn build_proxy_client(proxy_addr: SocketAddr) -> Result<reqwest::Client, String>
     reqwest::Client::builder()
         .proxy(proxy)
         .pool_max_idle_per_host(0)
-        .connect_timeout(Duration::from_secs(6))
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("reqwest client build error: {e}"))
 }
@@ -1646,11 +1654,20 @@ async fn main() -> Result<(), String> {
     let mut csv_by_mode: HashMap<TrialMode, Vec<SecondSample>> = HashMap::new();
     let mut total_os_rx_bytes_all_trials = 0u64;
     let mut total_app_rx_bytes_all_trials = 0u64;
-    let mut total_adapter_b_os_rx_bytes = 0u64;
+    let mut total_adapter_b_os_rx_bytes =
+        (cfg.prior_adapter_b_mib.max(0.0) * 1024.0 * 1024.0).round() as u64;
     let max_adapter_b_bytes = cfg.max_adapter_b_mib.saturating_mul(1024 * 1024);
-    let mut adapter_b_cap_exceeded = false;
+    let mut adapter_b_cap_exceeded = total_adapter_b_os_rx_bytes >= max_adapter_b_bytes;
 
     'rounds: for round in 1..=cfg.rounds {
+        if adapter_b_cap_exceeded {
+            println!(
+                "  !! ADAPTER B DATA CAP ALREADY REACHED ({:.2} MiB >= {} MiB): aborting before starting trials.",
+                total_adapter_b_os_rx_bytes as f64 / (1024.0 * 1024.0),
+                cfg.max_adapter_b_mib
+            );
+            break 'rounds;
+        }
         let offset = (round - 1) % cfg.modes.len();
         for idx in 0..cfg.modes.len() {
             let mode = cfg.modes[(offset + idx) % cfg.modes.len()];

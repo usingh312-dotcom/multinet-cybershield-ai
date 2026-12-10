@@ -2689,4 +2689,233 @@ mod tests {
         s.reset_path_throughput("wan-wifi");
         assert!(s.path_throughput.get("wan-wifi").is_none(), "stale throughput must clear on reset");
     }
+
+    #[test]
+    fn equal_share_splits_1000_picks_within_tolerance_and_decays_idle_spike() {
+        let mut s = ProxyState::new();
+        s.scheduling_policy = ProxySchedulingPolicy::BalancedEqualShare;
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let eth = test_path("wan-eth2", "Ethernet 2", 35.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), eth.clone()];
+
+        // Equal steady throughput (20 Mbps each) -> balanced DRR branch
+        s.record_throughput_sample("wan-wifi", 2_500_000, Duration::from_secs(1));
+        s.record_throughput_sample("wan-eth2", 2_500_000, Duration::from_secs(1));
+
+        let mut wifi_picks = 0usize;
+        let mut eth_picks = 0usize;
+        for _ in 0..1000 {
+            let (sel, _) = s.select_path_from_candidates(&paths, Some(DEFAULT_FAIR_QUANTUM_BYTES));
+            if sel.path_id == "wan-wifi" {
+                wifi_picks += 1;
+            } else {
+                eth_picks += 1;
+            }
+        }
+        // Explicit tolerance: +/- 2% around 500/500 (480..=520)
+        assert!(
+            (480..=520).contains(&wifi_picks) && (480..=520).contains(&eth_picks),
+            "expected 1000 picks within 480..=520 each, got wifi={wifi_picks}, eth={eth_picks}"
+        );
+        let max_debt = s.path_fair_state.values().map(|f| f.debt_bytes).max().unwrap_or(0);
+        let min_debt = s.path_fair_state.values().map(|f| f.debt_bytes).min().unwrap_or(0);
+        assert_eq!(min_debt, 0, "re-basing must keep min_debt == 0");
+        assert!(
+            max_debt <= DEFAULT_FAIR_QUANTUM_BYTES as i64,
+            "debt_bytes must remain bounded, got {max_debt}"
+        );
+
+        // Idle EWMA decay recovery: if Wi-Fi spiked to 50 Mbps and went idle for 10 s,
+        // its effective fair EWMA decays below Eth2 (20 Mbps), preventing permanent lock-in.
+        s.record_throughput_sample("wan-wifi", 6_250_000, Duration::from_secs(1));
+        if let Some(tp) = s.path_throughput.get_mut("wan-wifi") {
+            tp.last_sample_at = Some(Instant::now() - Duration::from_secs(10));
+        }
+        let decayed = s.effective_fair_ewma_bps("wan-wifi");
+        assert!(
+            decayed < 5_000_000.0,
+            "expected idle Wi-Fi fair EWMA to decay well below 5 Mbps after 10 s, got {decayed}"
+        );
+        let (recovered, _) = s.select_path_from_candidates(&paths, None);
+        assert_eq!(
+            recovered.path_id, "wan-wifi",
+            "idle-decayed path must be re-admitted instead of locked out"
+        );
+    }
+
+    #[test]
+    fn adaptive_floor_guard_forces_best_single_and_readmits_on_recovery() {
+        let mut s = ProxyState::new();
+        s.scheduling_policy = ProxySchedulingPolicy::Adaptive;
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let eth = test_path("wan-eth2", "Ethernet 2", 40.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), eth.clone()];
+
+        // Warm up both paths (>= FLOOR_GUARD_MIN_SAMPLES = 3) at 40 Mbps Wi-Fi + 20 Mbps Eth2
+        for _ in 0..FLOOR_GUARD_MIN_SAMPLES {
+            s.record_throughput_sample("wan-wifi", 5_000_000, Duration::from_secs(1));
+            s.record_throughput_sample("wan-eth2", 2_500_000, Duration::from_secs(1));
+        }
+        let _ = s.select_path_from_candidates(&paths, None);
+        assert_eq!(s.floor_guard_forced_total, 0, "guard must not fire above 95% floor");
+
+        // Drop combined EWMA below 95% of 40 Mbps peak (e.g. Wi-Fi 28 Mbps + Eth2 4 Mbps = 32 < 38 Mbps)
+        if let Some(tp) = s.path_throughput.get_mut("wan-wifi") {
+            tp.ewma_bps = Some(28_000_000.0);
+        }
+        if let Some(tp) = s.path_throughput.get_mut("wan-eth2") {
+            tp.ewma_bps = Some(4_000_000.0);
+        }
+        let mut wifi_forced = 0usize;
+        let mut eth_explored = 0usize;
+        for _ in 0..20 {
+            let (sel, _) = s.select_path_from_candidates(&paths, None);
+            if sel.path_id == "wan-wifi" {
+                wifi_forced += 1;
+            } else {
+                eth_explored += 1;
+            }
+        }
+        assert_eq!(s.floor_guard_forced_total, 18, "expected 18 forced dispatches out of 20");
+        assert_eq!(s.floor_guard_explore_total, 2, "expected 2 deterministic 1-in-10 explore dispatches");
+        assert_eq!(wifi_forced, 18);
+        assert_eq!(eth_explored, 2);
+
+        // Recover Eth2 to 18 Mbps (combined 28 + 18 = 46 >= 38 Mbps) -> guard resets & re-admits Eth2
+        if let Some(tp) = s.path_throughput.get_mut("wan-eth2") {
+            tp.ewma_bps = Some(18_000_000.0);
+        }
+        s.per_path_active.insert("wan-wifi".into(), 3);
+        s.per_path_active.insert("wan-eth2".into(), 0);
+        let before_forced = s.floor_guard_forced_total;
+        let (sel, _) = s.select_path_from_candidates(&paths, None);
+        assert_eq!(s.floor_guard_forced_total, before_forced, "guard must not fire after recovery");
+        assert_eq!(s.floor_guard_forced_count, 0, "forced counter must reset on recovery");
+        assert_eq!(sel.path_id, "wan-eth2", "recovered path must be re-admitted");
+    }
+
+    #[test]
+    fn dead_path_routes_100_percent_to_live_path_across_all_policies() {
+        for policy in [
+            ProxySchedulingPolicy::Adaptive,
+            ProxySchedulingPolicy::BalancedEqualShare,
+            ProxySchedulingPolicy::RoundRobin,
+        ] {
+            let mut s = ProxyState::new();
+            s.scheduling_policy = policy;
+            let dead = test_path("wan-wifi", "Wi-Fi", 10.0, PathHealth::Unhealthy, false);
+            let live = test_path("wan-eth2", "Ethernet 2", 45.0, PathHealth::Healthy, true);
+            s.record_throughput_sample("wan-wifi", 5_000_000, Duration::from_secs(1));
+            s.record_throughput_sample("wan-eth2", 2_000_000, Duration::from_secs(1));
+
+            let eligible: Vec<WanPathRecord> = vec![dead, live]
+                .into_iter()
+                .filter(|p| p.is_eligible && p.available && p.state != PathHealth::Unhealthy)
+                .collect();
+            assert_eq!(eligible.len(), 1);
+            for _ in 0..100 {
+                let (sel, fb) = s.select_path_from_candidates(&eligible, None);
+                assert_eq!(sel.path_id, "wan-eth2", "policy {policy:?} must route 100% to live path");
+                assert!(fb.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn both_paths_dead_returns_clean_error_without_panic_or_hang() {
+        let mut reg = WanPathRegistry::new();
+        reg.insert_path_record(test_path("wan-wifi", "Wi-Fi", 15.0, PathHealth::Unhealthy, false));
+        reg.insert_path_record(test_path("wan-eth2", "Ethernet 2", 35.0, PathHealth::Unhealthy, false));
+        let registry = Arc::new(Mutex::new(reg));
+
+        let cfg = LocalProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(5),
+            max_consecutive_failures: 3,
+            health_probe_interval: Duration::from_secs(60),
+            auto_discovery: false,
+        };
+        let server = LocalProxyServer::new(cfg, registry);
+        server.start().await.expect("start proxy");
+        let addr = server.bound_addr().await;
+
+        let mut client = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+            .await
+            .expect("connect should not hang")
+            .expect("connect to local proxy");
+        client
+            .write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+            .await
+            .expect("write CONNECT");
+
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("proxy must not hang when both paths are dead")
+            .expect("read proxy error response");
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 502")
+                || resp.starts_with("HTTP/1.1 503")
+                || resp.starts_with("HTTP/1.1 504"),
+            "expected clean 5xx error response when both paths are dead, got: {resp:?}"
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn path_fair_state_consistent_under_concurrent_picks() {
+        let mut init = ProxyState::new();
+        init.scheduling_policy = ProxySchedulingPolicy::BalancedEqualShare;
+        init.record_throughput_sample("wan-wifi", 2_500_000, Duration::from_secs(1));
+        init.record_throughput_sample("wan-eth2", 2_500_000, Duration::from_secs(1));
+        let shared = Arc::new(std::sync::Mutex::new(init));
+
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let eth = test_path("wan-eth2", "Ethernet 2", 35.0, PathHealth::Healthy, true);
+        let paths = Arc::new(vec![wifi, eth]);
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let st = Arc::clone(&shared);
+            let ps = Arc::clone(&paths);
+            handles.push(std::thread::spawn(move || {
+                let mut w = 0usize;
+                let mut e = 0usize;
+                for _ in 0..250 {
+                    let mut guard = st.lock().unwrap();
+                    let (sel, _) = guard.select_path_from_candidates(&ps, Some(DEFAULT_FAIR_QUANTUM_BYTES));
+                    if sel.path_id == "wan-wifi" {
+                        w += 1;
+                    } else {
+                        e += 1;
+                    }
+                }
+                (w, e)
+            }));
+        }
+
+        let mut total_w = 0usize;
+        let mut total_e = 0usize;
+        for h in handles {
+            let (w, e) = h.join().expect("worker thread must not panic");
+            total_w += w;
+            total_e += e;
+        }
+        assert_eq!(total_w + total_e, 2000);
+        assert!(
+            (980..=1020).contains(&total_w) && (980..=1020).contains(&total_e),
+            "expected balanced concurrent picks within 980..=1020, got w={total_w}, e={total_e}"
+        );
+        let guard = shared.lock().unwrap();
+        for (id, fair) in &guard.path_fair_state {
+            assert!(fair.bytes_ewma_bps.is_finite(), "EWMA for {id} must stay finite");
+            assert!(
+                fair.debt_bytes >= 0 && fair.debt_bytes <= DEFAULT_FAIR_QUANTUM_BYTES as i64,
+                "debt_bytes for {id} out of bounds: {}",
+                fair.debt_bytes
+            );
+        }
+    }
 }

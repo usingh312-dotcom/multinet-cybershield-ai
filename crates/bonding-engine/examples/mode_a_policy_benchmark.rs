@@ -29,6 +29,36 @@ const TARGET_BASE_URL: &str = "https://speed.cloudflare.com/__down";
 const TRACE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
 const SMALL_CHUNK_BYTES: usize = 524_288; // 512 KiB
 const LARGE_CHUNK_BYTES: usize = 4_194_304; // 4 MiB
+const STREAMING_SEGMENT_BYTES: usize = 3_145_728; // 3 MiB (2-4 MB adaptive video segment)
+const STREAMING_STALL_THRESHOLD_SECS: f64 = 4.0; // 4 s playback window at 8 Mbps
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Workload {
+    SingleConn,
+    MultiConn,
+    Streaming,
+}
+
+impl Workload {
+    fn as_str(self) -> &'static str {
+        match self {
+            Workload::SingleConn => "single-conn",
+            Workload::MultiConn => "multi-conn",
+            Workload::Streaming => "streaming",
+        }
+    }
+}
+
+fn default_bench_results_dir() -> PathBuf {
+    let now = time::OffsetDateTime::now_utc();
+    let date_dir = format!(
+        "{:04}-{:02}-{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    PathBuf::from("bench_results").join(date_dir)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile {
@@ -120,6 +150,8 @@ enum ExpectedUpstream {
 #[derive(Debug, Clone)]
 struct CliConfig {
     profile: Profile,
+    workload: Workload,
+    target_url: String,
     modes: Vec<TrialMode>,
     duration_secs: u64,
     rounds: usize,
@@ -138,30 +170,35 @@ fn print_help() {
         "Usage: mode_a_policy_benchmark [OPTIONS]\n\
          \n\
          Options:\n\
-           --profile <small|large>         Workload chunk size (small=524288 B, large=4194304 B; default: small)\n\
-           --modes <csv>                   Comma-separated modes: single_a,single_b,adaptive,balanced_equal_share,round_robin (default: all)\n\
-           --workers <n>                   Concurrent HTTPS download workers (default: 8)\n\
-           --duration-secs <n>             Active seconds per trial (default: 30)\n\
-           --rounds <n>                    Interleaved rounds (default: 3)\n\
-           --idle-secs <n>                 Idle pre-check / inter-trial gap seconds (default: 10)\n\
-           --output-dir <path>             Output directory for CSVs and summary.json (default: benchmark-output)\n\
-           --output-tag <string>           Suffix tag appended to CSV and summary filenames\n\
+           --mode <wifi-only|eth2-only|mode-a>   Single mode selector (shorthand for --modes)\n\
+           --modes <csv>                         Comma-separated modes: single_a,single_b,adaptive,balanced_equal_share,round_robin (default: all)\n\
+           --workload <single-conn|multi-conn|streaming>  Traffic workload (default: multi-conn)\n\
+           --profile <small|large>               Chunk size for non-streaming workloads (small=524288 B, large=4194304 B; default: small)\n\
+           --url <url>                           Configurable public HTTP(S) test endpoint (default: https://speed.cloudflare.com/__down)\n\
+           --workers <n>                         Parallel workers for multi-conn workload (default: 8)\n\
+           --duration, --duration-secs <n>       Active seconds per trial (default: 120)\n\
+           --trials, --rounds <n>                Interleaved trials/rounds (default: 5)\n\
+           --idle-secs <n>                       Idle pre-check / inter-trial gap seconds (default: 10)\n\
+           --output-dir <path>                   Output directory for CSVs and JSON (default: bench_results/YYYY-MM-DD/)\n\
+           --output-tag <string>                 Suffix tag appended to CSV and summary filenames\n\
            --expect-upstream <same|independent>  Abort before any trial if detected public-IP upstream contradicts expectation\n\
-           --max-adapter-b-mib <n>         Abort session cleanly (saving partial results) if Adapter B RX exceeds N MiB (default: 600)\n\
-           --list-adapters                 Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
-           --help, -h                      Show this help message and exit"
+           --max-adapter-b-mib <n>               Abort session cleanly (saving partial results) if Adapter B RX exceeds N MiB (default: 600)\n\
+           --list-adapters                       Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
+           --help, -h                            Show this help message and exit"
     );
 }
 
 fn parse_cli() -> Result<CliConfig, String> {
     let mut cfg = CliConfig {
         profile: Profile::Small,
+        workload: Workload::MultiConn,
+        target_url: TARGET_BASE_URL.to_string(),
         modes: TrialMode::ALL.to_vec(),
-        duration_secs: 30,
-        rounds: 3,
+        duration_secs: 120,
+        rounds: 5,
         idle_secs: 10,
         workers: 8,
-        output_dir: PathBuf::from("benchmark-output"),
+        output_dir: default_bench_results_dir(),
         output_tag: None,
         expect_upstream: None,
         max_adapter_b_mib: 600,
@@ -206,6 +243,45 @@ fn parse_cli() -> Result<CliConfig, String> {
                 });
                 i += 2;
             }
+            "--workload" => {
+                let v = next_val(i)?;
+                cfg.workload = match v {
+                    "single-conn" | "single_conn" => Workload::SingleConn,
+                    "multi-conn" | "multi_conn" => Workload::MultiConn,
+                    "streaming" => Workload::Streaming,
+                    other => {
+                        return Err(format!(
+                            "invalid --workload '{other}' (use single-conn|multi-conn|streaming)"
+                        ))
+                    }
+                };
+                i += 2;
+            }
+            "--url" => {
+                let v = next_val(i)?.trim();
+                if !v.starts_with("http://") && !v.starts_with("https://") {
+                    return Err(format!("invalid --url '{v}' (must start with http:// or https://)"));
+                }
+                cfg.target_url = v.to_string();
+                i += 2;
+            }
+            "--mode" => {
+                let v = next_val(i)?;
+                let mapped = match v {
+                    "wifi-only" | "wifi_only" | "single_a" => TrialMode::SingleA,
+                    "eth2-only" | "eth2_only" | "single_b" => TrialMode::SingleB,
+                    "mode-a" | "mode_a" | "adaptive" => TrialMode::Adaptive,
+                    "balanced_equal_share" => TrialMode::BalancedEqualShare,
+                    "round_robin" => TrialMode::RoundRobin,
+                    other => {
+                        return Err(format!(
+                            "invalid --mode '{other}' (use wifi-only|eth2-only|mode-a)"
+                        ))
+                    }
+                };
+                cfg.modes = vec![mapped];
+                i += 2;
+            }
             "--profile" => {
                 let v = next_val(i)?;
                 cfg.profile = match v {
@@ -229,16 +305,16 @@ fn parse_cli() -> Result<CliConfig, String> {
                 cfg.modes = parsed;
                 i += 2;
             }
-            "--duration-secs" => {
+            "--duration" | "--duration-secs" => {
                 cfg.duration_secs = next_val(i)?
                     .parse()
-                    .map_err(|e| format!("invalid --duration-secs: {e}"))?;
+                    .map_err(|e| format!("invalid {key}: {e}"))?;
                 i += 2;
             }
-            "--rounds" => {
+            "--trials" | "--rounds" => {
                 cfg.rounds = next_val(i)?
                     .parse()
-                    .map_err(|e| format!("invalid --rounds: {e}"))?;
+                    .map_err(|e| format!("invalid {key}: {e}"))?;
                 i += 2;
             }
             "--idle-secs" => {
@@ -636,6 +712,9 @@ struct WorkerCounters {
     req_conn_err: AtomicU64,
     req_incomplete: AtomicU64,
     req_cancelled: AtomicU64,
+    streaming_segments: AtomicU64,
+    streaming_stalls: AtomicU64,
+    streaming_max_fetch_ms: AtomicU64,
     http_status_counts: Mutex<BTreeMap<u16, u64>>,
 }
 
@@ -696,9 +775,14 @@ struct TrialResult {
     os_diff_warning: bool,
     steady_os_wifi_median_mbps: f64,
     steady_os_eth_median_mbps: f64,
+    steady_os_total_avg_mbps: f64,
     steady_os_total_median_mbps: f64,
     steady_os_total_p05_mbps: f64,
+    steady_os_total_p10_mbps: f64,
+    steady_os_total_p90_mbps: f64,
     steady_os_total_p95_mbps: f64,
+    steady_os_total_min_mbps: f64,
+    steady_os_total_max_mbps: f64,
     steady_os_wifi_share_pct: f64,
     steady_os_eth_share_pct: f64,
     rolling_5s_wifi_share_min_pct: f64,
@@ -709,6 +793,9 @@ struct TrialResult {
     steady_proxy_imbalance_median_mbps: f64,
     steady_proxy_imbalance_p90_mbps: f64,
     settle_sec: Option<u64>,
+    streaming_segments: u64,
+    streaming_stalls: u64,
+    streaming_max_fetch_ms: u64,
     wifi_flows_dispatched: u64,
     eth_flows_dispatched: u64,
     wifi_max_inflight: usize,
@@ -732,6 +819,8 @@ struct TrialResult {
 struct BenchmarkSummary {
     commit_hash: String,
     timestamp_unix_ms: u64,
+    workload: String,
+    target_url: String,
     profile: String,
     chunk_bytes: usize,
     workers: usize,
@@ -882,19 +971,37 @@ async fn run_single_trial(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(WorkerCounters::default());
-    let url = format!("{TARGET_BASE_URL}?bytes={}", cfg.profile.chunk_bytes());
-    let expected_bytes = cfg.profile.chunk_bytes() as u64;
+    let expected_bytes: u64 = match cfg.workload {
+        Workload::Streaming => STREAMING_SEGMENT_BYTES as u64,
+        Workload::SingleConn | Workload::MultiConn => cfg.profile.chunk_bytes() as u64,
+    };
+    let effective_workers = match cfg.workload {
+        Workload::SingleConn | Workload::Streaming => 1,
+        Workload::MultiConn => cfg.workers,
+    };
+    let use_cf_query = cfg.target_url.contains("speed.cloudflare.com/__down");
+    let url = if use_cf_query {
+        if cfg.target_url.contains('?') {
+            cfg.target_url.clone()
+        } else {
+            format!("{}?bytes={expected_bytes}", cfg.target_url)
+        }
+    } else {
+        cfg.target_url.clone()
+    };
+    let is_streaming = cfg.workload == Workload::Streaming;
 
-    // 3. Launch concurrent HTTPS workers through LocalProxyServer
-    let mut handles = Vec::with_capacity(cfg.workers);
-    for _ in 0..cfg.workers {
+    // 3. Launch HTTPS worker(s) through LocalProxyServer
+    let mut handles = Vec::with_capacity(effective_workers);
+    for _ in 0..effective_workers {
         let stop = Arc::clone(&stop_flag);
         let c = Arc::clone(&counters);
         let req_url = url.clone();
         let client = build_proxy_client(proxy_addr)?;
         handles.push(tokio::spawn(async move {
             while !stop.load(Ordering::Relaxed) {
-                let send_fut = client
+                let seg_t0 = Instant::now();
+                let mut req_builder = client
                     .get(&req_url)
                     .header(
                         "User-Agent",
@@ -903,8 +1010,12 @@ async fn run_single_trial(
                     .header("Accept", "*/*")
                     .header("Referer", "https://speed.cloudflare.com/")
                     .header("Origin", "https://speed.cloudflare.com")
-                    .header("Connection", "close")
-                    .send();
+                    .header("Connection", "close");
+                if !use_cf_query {
+                    req_builder = req_builder
+                        .header("Range", format!("bytes=0-{}", expected_bytes.saturating_sub(1)));
+                }
+                let send_fut = req_builder.send();
 
                 let resp = match send_fut.await {
                     Ok(r) => r,
@@ -919,7 +1030,7 @@ async fn run_single_trial(
                 };
 
                 let status = resp.status().as_u16();
-                if status != 200 {
+                if status != 200 && status != 206 {
                     if status == 429 {
                         c.req_http_429.fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -963,6 +1074,15 @@ async fn run_single_trial(
                     c.req_incomplete.fetch_add(1, Ordering::Relaxed);
                 } else {
                     c.req_ok.fetch_add(1, Ordering::Relaxed);
+                    if is_streaming {
+                        let seg_secs = seg_t0.elapsed().as_secs_f64();
+                        let seg_ms = (seg_secs * 1000.0).round() as u64;
+                        c.streaming_segments.fetch_add(1, Ordering::Relaxed);
+                        c.streaming_max_fetch_ms.fetch_max(seg_ms, Ordering::Relaxed);
+                        if seg_secs > STREAMING_STALL_THRESHOLD_SECS {
+                            c.streaming_stalls.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
         }));
@@ -1274,9 +1394,18 @@ async fn run_single_trial(
         os_diff_warning: proxy_vs_os_diff_pct > 5.0,
         steady_os_wifi_median_mbps: percentile(&st_os_w, 0.50),
         steady_os_eth_median_mbps: percentile(&st_os_e, 0.50),
+        steady_os_total_avg_mbps: if st_os_tot.is_empty() {
+            0.0
+        } else {
+            st_os_tot.iter().sum::<f64>() / st_os_tot.len() as f64
+        },
         steady_os_total_median_mbps,
         steady_os_total_p05_mbps: percentile(&st_os_tot, 0.05),
+        steady_os_total_p10_mbps: percentile(&st_os_tot, 0.10),
+        steady_os_total_p90_mbps: percentile(&st_os_tot, 0.90),
         steady_os_total_p95_mbps: percentile(&st_os_tot, 0.95),
+        steady_os_total_min_mbps: st_os_tot.iter().copied().fold(f64::INFINITY, f64::min).min(steady_os_total_median_mbps),
+        steady_os_total_max_mbps: st_os_tot.iter().copied().fold(0.0_f64, f64::max),
         steady_os_wifi_share_pct,
         steady_os_eth_share_pct,
         rolling_5s_wifi_share_min_pct,
@@ -1287,6 +1416,9 @@ async fn run_single_trial(
         steady_proxy_imbalance_median_mbps: percentile(&st_proxy_imb, 0.50),
         steady_proxy_imbalance_p90_mbps: percentile(&st_proxy_imb, 0.90),
         settle_sec,
+        streaming_segments: counters.streaming_segments.load(Ordering::Relaxed),
+        streaming_stalls: counters.streaming_stalls.load(Ordering::Relaxed),
+        streaming_max_fetch_ms: counters.streaming_max_fetch_ms.load(Ordering::Relaxed),
         wifi_flows_dispatched: end_tel
             .per_path_total_flows
             .get(a_id)
@@ -1465,16 +1597,22 @@ async fn main() -> Result<(), String> {
     };
     let commit_hash = git_short_head();
 
-    println!("=== NM-08.A1 Mode A Policy Benchmark ===");
+    println!("=== NM-08.A1 / NM-08.W1 Mode A Policy Benchmark ===");
     println!(
-        "Commit: {} | Profile: {} ({} B) | Workers: {} | Duration: {}s | Rounds: {} | Idle: {}s | Tag: {}",
+        "Commit: {} | Workload: {} | Profile: {} ({} B) | Workers: {} | Duration: {}s | Trials: {} | Idle: {}s | URL: {} | Tag: {}",
         commit_hash,
+        cfg.workload.as_str(),
         cfg.profile.as_str(),
-        cfg.profile.chunk_bytes(),
-        cfg.workers,
+        if cfg.workload == Workload::Streaming {
+            STREAMING_SEGMENT_BYTES
+        } else {
+            cfg.profile.chunk_bytes()
+        },
+        if cfg.workload == Workload::MultiConn { cfg.workers } else { 1 },
         cfg.duration_secs,
         cfg.rounds,
         cfg.idle_secs,
+        cfg.target_url,
         cfg.output_tag.as_deref().unwrap_or("<none>")
     );
     for d in &descriptors {
@@ -1760,36 +1898,37 @@ async fn main() -> Result<(), String> {
     }
     println!("Note: {accounting_note}");
     println!(
-        "{:<22} {:>8} {:>7} {:>7} {:>8} {:>8} {:>9} {:>13} {:>7} {:>8} {:>9}",
-        "Mode", "OsSteady", "OsP05", "OsP95", "AppTot", "ProxyTot", "WifiSh%", "Roll5sMin..Max", "InBand", "ImbDiag", "ProxyVsOs"
+        "{:<22} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6} {:>5} {:>8}",
+        "Mode", "AvgMbps", "MedMbps", "P10", "P90", "Min", "Max", "AppTot", "Stalls", "Errs", "WifiSh%"
     );
     for &mode in &cfg.modes {
         let ts: Vec<&TrialResult> = all_trials.iter().filter(|t| t.mode == mode.slug()).collect();
-        let o_st = percentile(&ts.iter().map(|t| t.steady_os_total_median_mbps).collect::<Vec<_>>(), 0.50);
-        let o_p05 = percentile(&ts.iter().map(|t| t.steady_os_total_p05_mbps).collect::<Vec<_>>(), 0.50);
-        let o_p95 = percentile(&ts.iter().map(|t| t.steady_os_total_p95_mbps).collect::<Vec<_>>(), 0.50);
+        let o_avg = percentile(&ts.iter().map(|t| t.steady_os_total_avg_mbps).collect::<Vec<_>>(), 0.50);
+        let o_med = percentile(&ts.iter().map(|t| t.steady_os_total_median_mbps).collect::<Vec<_>>(), 0.50);
+        let o_p10 = percentile(&ts.iter().map(|t| t.steady_os_total_p10_mbps).collect::<Vec<_>>(), 0.50);
+        let o_p90 = percentile(&ts.iter().map(|t| t.steady_os_total_p90_mbps).collect::<Vec<_>>(), 0.50);
+        let o_min = ts.iter().map(|t| t.steady_os_total_min_mbps).fold(f64::INFINITY, f64::min).min(o_med);
+        let o_max = ts.iter().map(|t| t.steady_os_total_max_mbps).fold(0.0_f64, f64::max);
         let a_tot = percentile(&ts.iter().map(|t| t.app_payload_mbps).collect::<Vec<_>>(), 0.50);
-        let p_tot = percentile(&ts.iter().map(|t| t.proxy_total_mbps).collect::<Vec<_>>(), 0.50);
+        let stalls: u64 = ts.iter().map(|t| t.streaming_stalls).sum();
+        let errs: u64 = ts
+            .iter()
+            .map(|t| t.req_http_429 + t.req_http_other + t.req_conn_err + t.req_incomplete)
+            .sum();
         let w_sh = percentile(&ts.iter().map(|t| t.steady_os_wifi_share_pct).collect::<Vec<_>>(), 0.50);
-        let r_min = ts.iter().map(|t| t.rolling_5s_wifi_share_min_pct).fold(100.0_f64, f64::min);
-        let r_max = ts.iter().map(|t| t.rolling_5s_wifi_share_max_pct).fold(0.0_f64, f64::max);
-        let in_band = !ts.is_empty() && ts.iter().all(|t| t.share_in_band);
-        let o_imb = percentile(&ts.iter().map(|t| t.steady_os_imbalance_median_mbps).collect::<Vec<_>>(), 0.50);
-        let diff = percentile(&ts.iter().map(|t| t.proxy_vs_os_diff_pct).collect::<Vec<_>>(), 0.50);
         println!(
-            "{:<22} {:>8.2} {:>7.2} {:>7.2} {:>8.2} {:>8.2} {:>8.1}% {:>5.1}-{:<6.1}% {:>7} {:>8.2} {:>8.1}%",
+            "{:<22} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>7.2} {:>6} {:>5} {:>7.1}%",
             mode.slug(),
-            o_st,
-            o_p05,
-            o_p95,
+            o_avg,
+            o_med,
+            o_p10,
+            o_p90,
+            o_min,
+            o_max,
             a_tot,
-            p_tot,
-            w_sh,
-            r_min,
-            r_max,
-            if mode.is_dual() { if in_band { "PASS" } else { "FAIL" } } else { "-" },
-            o_imb,
-            diff
+            stalls,
+            errs,
+            w_sh
         );
     }
     println!(
@@ -1810,6 +1949,8 @@ async fn main() -> Result<(), String> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
+        workload: cfg.workload.as_str().to_string(),
+        target_url: cfg.target_url.clone(),
         profile: cfg.profile.as_str().to_string(),
         chunk_bytes: cfg.profile.chunk_bytes(),
         workers: cfg.workers,

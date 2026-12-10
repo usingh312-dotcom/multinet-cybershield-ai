@@ -28,4 +28,5 @@ Thumbs.db
 packaging/staging/
 packaging/output/
 benchmark-output/
+bench_results/
 

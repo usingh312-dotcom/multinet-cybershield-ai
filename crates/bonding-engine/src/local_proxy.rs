@@ -38,10 +38,16 @@ const EQUAL_SHARE_IMBALANCE_THRESHOLD_BPS: f64 = 1_500_000.0;
 const DEFAULT_FAIR_QUANTUM_BYTES: u64 = 262_144;
 /// Half-life (seconds) for decaying `peak_single_bps` toward current EWMA so transient bursts
 /// do not permanently wedge the Adaptive Floor Guard onto a single link.
-const PEAK_DECAY_HALF_LIFE_SECS: f64 = 30.0;
+const PEAK_DECAY_HALF_LIFE_SECS: f64 = 15.0;
+/// Minimum completed throughput samples per path before updating `peak_single_bps` or allowing
+/// the Adaptive Floor Guard to fire (prevents sec-0 cold-start bursts from latching a high peak).
+const FLOOR_GUARD_MIN_SAMPLES: u64 = 3;
 /// Maximum sample age (seconds) for the Adaptive Floor Guard to treat path estimates as fresh.
 /// If any candidate path's `last_sample_at` is missing or older than this, the guard is inconclusive.
 const FLOOR_GUARD_STALE_SECS: u64 = 12;
+/// Idle half-life (seconds) for `BalancedEqualShare` fair EWMA when a path has zero active flows,
+/// preventing a brief EWMA spike from permanently locking all traffic onto the other path.
+const FAIR_EWMA_IDLE_HALF_LIFE_SECS: f64 = 2.0;
 /// Deterministic exploration cadence while the Adaptive Floor Guard is forcing single-link dispatch:
 /// every Nth forced flow (1 in 10) is sent to the other healthy path to keep its EWMA fresh.
 const FLOOR_GUARD_EXPLORE_EVERY_N: u64 = 10;
@@ -491,8 +497,10 @@ impl ProxyState {
         };
         entry.ewma_bps = Some(new_ewma);
         let now = Instant::now();
-        entry.update_decayed_peak(new_ewma, now);
         entry.sample_count = entry.sample_count.saturating_add(1);
+        if entry.sample_count >= FLOOR_GUARD_MIN_SAMPLES {
+            entry.update_decayed_peak(new_ewma, now);
+        }
         entry.last_sample_at = Some(now);
 
         let fair = self.path_fair_state.entry(path_id.to_string()).or_default();
@@ -543,6 +551,23 @@ impl ProxyState {
         (COLD_START_DEFAULT_BPS * rtt_bias * state_factor).max(50_000.0)
     }
 
+    /// Effective EWMA for `BalancedEqualShare`: decays toward `0.0` while a path has zero
+    /// active flows so a past burst cannot permanently freeze traffic onto the other path.
+    fn effective_fair_ewma_bps(&self, path_id: &str) -> f64 {
+        let raw = self
+            .path_fair_state
+            .get(path_id)
+            .map(|f| if f.bytes_ewma_bps.is_finite() { f.bytes_ewma_bps } else { 0.0 })
+            .unwrap_or(0.0);
+        if raw <= 0.0 || self.effective_load(path_id) > 0 {
+            return raw;
+        }
+        match self.path_throughput.get(path_id).and_then(|tp| tp.last_sample_at) {
+            Some(ts) => raw * 0.5_f64.powf(ts.elapsed().as_secs_f64() / FAIR_EWMA_IDLE_HALF_LIFE_SECS),
+            None => raw,
+        }
+    }
+
     /// Equal-share dispatch for `BalancedEqualShare`:
     /// - Computes `imbalance = max_ewma - min_ewma` across healthy paths.
     /// - If `imbalance < 1.5 Mbps`, alternates paths via deficit round-robin, charging
@@ -556,11 +581,7 @@ impl ProxyState {
         let mut min_ewma = f64::INFINITY;
         let mut max_ewma = f64::NEG_INFINITY;
         for &p in pool {
-            let ewma = self
-                .path_fair_state
-                .get(&p.path_id)
-                .map(|f| if f.bytes_ewma_bps.is_finite() { f.bytes_ewma_bps } else { 0.0 })
-                .unwrap_or(0.0);
+            let ewma = self.effective_fair_ewma_bps(&p.path_id);
             if ewma < min_ewma {
                 min_ewma = ewma;
             }
@@ -596,9 +617,7 @@ impl ProxyState {
                 .iter()
                 .map(|&p| {
                     let fair = self.path_fair_state.get(&p.path_id);
-                    let ewma = fair
-                        .map(|f| if f.bytes_ewma_bps.is_finite() { f.bytes_ewma_bps } else { 0.0 })
-                        .unwrap_or(0.0);
+                    let ewma = self.effective_fair_ewma_bps(&p.path_id);
                     let debt = fair.map(|f| f.debt_bytes).unwrap_or(0);
                     let last = fair.and_then(|f| f.last_dispatch);
                     (ewma, debt, last, p)
@@ -719,6 +738,10 @@ impl ProxyState {
                             all_fresh = false;
                             break;
                         };
+                        if tp.sample_count < FLOOR_GUARD_MIN_SAMPLES {
+                            all_fresh = false;
+                            break;
+                        }
                         if last_ts.elapsed() > stale_limit {
                             all_fresh = false;
                             break;

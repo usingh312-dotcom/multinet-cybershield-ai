@@ -1,42 +1,49 @@
 import { useState } from "react";
 import {
-  defaultRouteFor,
-  parentForRoute,
-  sidebarSections,
+  advancedNavItems,
+  simpleNavItems,
   useAppStore,
-  type NavParentId,
-  type SidebarEntry,
-  type SidebarEntryId
+  type NavId,
 } from "../store/appStore";
 import { useSystemStore } from "../store/systemStore";
+import { useDiagnosticsStore } from "../store/diagnosticsStore";
 import { cn } from "../lib/cn";
 import {
-  IconAnalytics, IconBonding, IconCheck, IconChevronDown, IconCopilot, IconDns, IconEndpoint,
-  IconFirewall, IconIncident, IconNetworkManager, IconOverview, IconPanelLeft,
-  IconReports, IconShield, IconSpeed, IconThreatDetection, IconThreatIntel, IconUser
+  IconAnalytics,
+  IconBonding,
+  IconCheck,
+  IconChevronDown,
+  IconCopilot,
+  IconNetworkManager,
+  IconOverview,
+  IconPanelLeft,
+  IconSettings,
+  IconShield,
+  IconSpeed,
+  IconIncident,
+  IconUser,
 } from "./ui/icons";
 import { IconButton } from "./ui/widgets";
 import { StatusIndicator } from "./ui/feedback";
 import type { ReactNode } from "react";
 
-const navIcons: Record<string, (p: { size?: number; className?: string }) => ReactNode> = {
-  "overview": IconOverview,
+const simpleIcons: Record<string, (p: { size?: number; className?: string }) => ReactNode> = {
+  home: IconOverview,
+  boost: IconBonding,
+  protection: IconShield,
+  settings: IconSettings,
+};
+
+const advancedIcons: Record<string, (p: { size?: number; className?: string }) => ReactNode> = {
+  overview: IconOverview,
   "network-manager": IconNetworkManager,
   "internet-bonding": IconBonding,
   "traffic-analytics": IconAnalytics,
   "speed-test": IconSpeed,
+  "benchmark-lab": IconSpeed,
   "security-overview": IconShield,
-  "threat-detection": IconThreatDetection,
-  "threat-intelligence": IconThreatIntel,
-  "endpoint-security": IconEndpoint,
-  "dns-protection": IconDns,
-  "ai-firewall": IconFirewall,
   "incident-response": IconIncident,
-  "security-reports": IconReports,
   "ai-copilot": IconCopilot,
-  "diagnostics": IconAnalytics,
-  "security-center": IconShield,
-  "incidents-reports": IconIncident
 };
 
 function ProductMark({ compact = false }: { compact?: boolean }) {
@@ -62,22 +69,11 @@ function ProductMark({ compact = false }: { compact?: boolean }) {
 export function ApplicationSidebar() {
   const { active, setActive, sidebarCollapsed, toggleSidebar } = useAppStore();
   const { foundation, database, error, loading } = useSystemStore();
-  const activeParent = parentForRoute(active);
-  const [expanded, setExpanded] = useState<SidebarEntryId[]>(activeParent ? [activeParent] : []);
+  const showAdvancedTools = useDiagnosticsStore((s) => s.showAdvancedTools);
+  const [advancedExpanded, setAdvancedExpanded] = useState(false);
 
-  const isParentOpen = (entry: SidebarEntry) =>
-    Boolean(entry.children) &&
-    (expanded.includes(entry.id) || entry.children!.some((child) => child.id === active));
-
-  const toggleParent = (id: SidebarEntryId) =>
-    setExpanded((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
-
-  const selectParent = (entry: SidebarEntry) => {
-    if (!expanded.includes(entry.id)) {
-      setExpanded((prev) => [...prev, entry.id]);
-    }
-    setActive(defaultRouteFor(entry.id as NavParentId));
-  };
+  const isAdvancedRoute = advancedNavItems.some((item) => item.id === active);
+  const isAdvancedOpen = advancedExpanded || isAdvancedRoute;
 
   const dbReady = Boolean(database?.migrations_applied);
   const coreHealthy = Boolean(foundation) && dbReady && !error;
@@ -108,128 +104,87 @@ export function ApplicationSidebar() {
 
       <nav
         aria-label="Primary navigation"
-        className={cn("min-h-0 flex-1 space-y-4 overflow-y-auto pb-2", sidebarCollapsed ? "px-1.5" : "px-3")}
+        className={cn("min-h-0 flex-1 space-y-4 overflow-y-auto py-2", sidebarCollapsed ? "px-1.5" : "px-3")}
       >
-        {sidebarSections.map((section) => (
-          <div key={section.label} role="group" aria-label={section.label}>
-            {!sidebarCollapsed && (
-              <div className="px-2 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">
-                {section.label}
-              </div>
-            )}
-            <ul className="space-y-1">
-              {section.items.map((entry) => {
-                const Icon = navIcons[entry.id];
-                const hasChildren = Boolean(entry.children?.length);
-                const isActive = active === entry.id;
-                const isParentActive = Boolean(entry.children?.some((child) => child.id === active));
-                const highlighted = isActive || isParentActive;
-                const open = isParentOpen(entry);
-                const childrenId = `sidebar-children-${entry.id}`;
+        <ul className="space-y-1.5">
+          {simpleNavItems.map((entry) => {
+            const Icon = simpleIcons[entry.id];
+            const isActive = active === entry.id;
+            return (
+              <li key={entry.id}>
+                <button
+                  type="button"
+                  onClick={() => setActive(entry.id as NavId)}
+                  title={sidebarCollapsed ? entry.label : undefined}
+                  aria-current={isActive ? "page" : undefined}
+                  className={cn(
+                    "flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-medium transition",
+                    isActive
+                      ? "bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-[0_6px_16px_rgba(37,99,235,0.26)]"
+                      : "text-slate-700 hover:bg-slate-100/90 hover:text-slate-900 focus:bg-slate-100",
+                    sidebarCollapsed && "justify-center px-0"
+                  )}
+                >
+                  {Icon && (
+                    <span className={cn("shrink-0", isActive ? "text-white" : "text-slate-400")}>
+                      {Icon({ size: 18 })}
+                    </span>
+                  )}
+                  {!sidebarCollapsed && <span className="truncate">{entry.label}</span>}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
 
-                return (
-                  <li key={entry.id}>
-                    <div className="flex items-center gap-0.5">
+        {showAdvancedTools && !sidebarCollapsed && (
+          <div className="border-t border-slate-200/80 pt-3" role="group" aria-label="Advanced">
+            <button
+              type="button"
+              onClick={() => setAdvancedExpanded((v) => !v)}
+              aria-expanded={isAdvancedOpen}
+              aria-controls="sidebar-advanced-tools"
+              className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
+            >
+              <span>Advanced</span>
+              <IconChevronDown
+                size={14}
+                className={cn("transition-transform", isAdvancedOpen && "rotate-180")}
+              />
+            </button>
+
+            {isAdvancedOpen && (
+              <ul id="sidebar-advanced-tools" aria-label="Advanced sections" className="mt-1.5 space-y-0.5 pl-1">
+                {advancedNavItems.map((child) => {
+                  const ChildIcon = advancedIcons[child.id];
+                  const childActive = active === child.id;
+                  return (
+                    <li key={child.id}>
                       <button
                         type="button"
-                        onClick={() => (hasChildren ? selectParent(entry) : setActive(entry.id as typeof active))}
-                        title={sidebarCollapsed ? entry.label : undefined}
-                        aria-current={highlighted ? "page" : undefined}
-                        aria-expanded={hasChildren ? open : undefined}
-                        aria-controls={hasChildren ? childrenId : undefined}
+                        onClick={() => setActive(child.id)}
+                        aria-current={childActive ? "page" : undefined}
                         className={cn(
-                          "flex min-w-0 flex-1 items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13.5px] font-medium transition",
-                          highlighted
-                            ? "border border-transparent bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-[0_6px_16px_rgba(37,99,235,0.26)]"
-                            : "border border-transparent text-slate-600 hover:bg-slate-100/90 hover:text-slate-900 focus:bg-slate-100"
+                          "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[13px] transition",
+                          childActive
+                            ? "bg-blue-50 font-semibold text-blue-700"
+                            : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                         )}
                       >
-                        {Icon && (
-                          <span
-                            className={cn(
-                              "shrink-0",
-                              highlighted
-                                ? "text-white"
-                                : entry.primary
-                                  ? "text-blue-600"
-                                  : "text-slate-400"
-                            )}
-                          >
-                            {Icon({})}
+                        {ChildIcon && (
+                          <span className={cn("shrink-0", childActive ? "text-blue-600" : "text-slate-400")}>
+                            {ChildIcon({ size: 14 })}
                           </span>
                         )}
-                        {!sidebarCollapsed && (
-                          <span className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
-                            <span className="truncate">{entry.label}</span>
-                            {entry.id === "ai-copilot" && (
-                              <span
-                                className={cn(
-                                  "rounded-full px-1.5 py-0.5 text-[9px] font-semibold leading-none",
-                                  highlighted
-                                    ? "bg-white/25 text-white"
-                                    : "bg-purple-100 text-purple-700"
-                                )}
-                              >
-                                Beta
-                              </span>
-                            )}
-                          </span>
-                        )}
+                        <span className="truncate">{child.label}</span>
                       </button>
-
-                      {hasChildren && !sidebarCollapsed && (
-                        <button
-                          type="button"
-                          onClick={() => toggleParent(entry.id)}
-                          aria-label={`${open ? "Collapse" : "Expand"} ${entry.label}`}
-                          aria-expanded={open}
-                          aria-controls={childrenId}
-                          className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 focus:bg-slate-100"
-                        >
-                          <IconChevronDown
-                            size={14}
-                            className={cn("transition-transform", open && "rotate-180")}
-                          />
-                        </button>
-                      )}
-                    </div>
-
-                    {hasChildren && !sidebarCollapsed && open && (
-                      <ul id={childrenId} aria-label={`${entry.label} sections`} className="ml-3 mt-1 space-y-0.5 border-l border-slate-200 pl-2">
-                        {entry.children!.map((child) => {
-                          const ChildIcon = navIcons[child.id];
-                          const childActive = active === child.id;
-                          return (
-                            <li key={child.id}>
-                              <button
-                                type="button"
-                                onClick={() => setActive(child.id)}
-                                aria-current={childActive ? "page" : undefined}
-                                className={cn(
-                                  "flex w-full items-center gap-2 rounded-lg px-2 py-1 text-[13px] transition",
-                                  childActive
-                                    ? "bg-blue-50 font-semibold text-blue-700"
-                                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900 focus:bg-slate-100"
-                                )}
-                              >
-                                {ChildIcon && (
-                                  <span className={cn("shrink-0", childActive ? "text-blue-600" : "text-slate-400")}>
-                                    {ChildIcon({ size: 14 })}
-                                  </span>
-                                )}
-                                <span className="truncate">{child.label}</span>
-                              </button>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
           </div>
-        ))}
+        )}
       </nav>
 
       <div
@@ -275,7 +230,7 @@ export function ApplicationSidebar() {
             type="button"
             onClick={() => setActive("settings")}
             aria-current={active === "settings" ? "page" : undefined}
-            title="Desktop Operator"
+            title="Settings"
             className={cn(
               "flex min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-xs transition",
               active === "settings"
@@ -285,7 +240,7 @@ export function ApplicationSidebar() {
             )}
           >
             <IconUser />
-            {!sidebarCollapsed && <span className="truncate">Desktop Operator</span>}
+            {!sidebarCollapsed && <span className="truncate">Settings</span>}
           </button>
           <IconButton
             icon={<IconPanelLeft size={15} />}

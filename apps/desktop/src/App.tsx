@@ -7,6 +7,9 @@ import { PageContainer, PageHeader } from "./components/ui/structure";
 import { EmptyState } from "./components/ui/feedback";
 import { IconDatabase } from "./components/ui/icons";
 import OverviewPage from "./pages/Overview";
+import HomePage from "./pages/Home";
+import BoostPage from "./pages/Boost";
+import ProtectionPage from "./pages/Protection";
 
 // Route-level dynamic imports: each heavy or infrequently-used screen loads on
 // first navigation.Overview stays part of the shell; Recharts travels only with
@@ -48,16 +51,21 @@ export default function App() {
   const { active } = useAppStore();
   const refresh = useSystemStore((s) => s.refresh);
   const loadUsageProfile = useDiagnosticsStore((s) => s.loadUsageProfile);
+  const loadUserPreferences = useDiagnosticsStore((s) => s.loadUserPreferences);
 
   useEffect(() => {
     void refresh();
     void loadUsageProfile();
-  }, [refresh, loadUsageProfile]);
+    void loadUserPreferences();
+  }, [refresh, loadUsageProfile, loadUserPreferences]);
 
   return (
     <AppLayout>
       <Suspense fallback={<PageFallback />}>
-        {active === "overview" ? <OverviewPage />
+        {active === "home" ? <HomePage />
+          : active === "boost" ? <BoostPage />
+          : active === "protection" ? <ProtectionPage />
+          : active === "overview" ? <OverviewPage />
           : active === "network-manager" ? <NetworkManagerPage />
           : active === "internet-bonding" ? <InternetBondingPage />
           : active === "traffic-analytics" ? <TrafficAnalyticsPage />

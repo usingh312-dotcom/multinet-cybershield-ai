@@ -7,11 +7,13 @@ import { ApplicationHeader } from "../../components/ApplicationHeader";
 import { invokeMock } from "../setup/browser";
 import { resetDiagnosticsStore } from "../../store/diagnosticsStore";
 import { resetSystemStore } from "../../store/systemStore";
+import { useAppStore } from "../../store/appStore";
 
 function enterNativeRuntime() {
   (globalThis as Record<string, unknown>).__TAURI_TEST_RUNTIME__ = true;
   resetSystemStore();
   resetDiagnosticsStore();
+  useAppStore.setState({ active: "internet-bonding" });
 }
 
 describe("NM-08.W2 Usage Profile Selector (Download / Streaming)", () => {

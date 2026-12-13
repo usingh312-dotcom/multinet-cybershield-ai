@@ -1,13 +1,20 @@
 import { create } from "zustand";
 
 export type NavId =
+  | "home" | "boost" | "protection"
   | "overview" | "network-manager" | "internet-bonding" | "traffic-analytics" | "speed-test" | "benchmark-lab"
   | "security-overview" | "threat-detection" | "threat-intelligence" | "endpoint-security" | "dns-protection"
   | "ai-firewall" | "incident-response" | "security-reports" | "ai-copilot" | "settings";
 
 /** Consolidated sidebar parents that group several existing routes. */
-export type NavParentId = "diagnostics" | "security-center" | "incidents-reports";
+export type NavParentId = "advanced" | "diagnostics" | "security-center" | "incidents-reports";
 export type SidebarEntryId = NavId | NavParentId;
+
+const SIMPLE_ROUTE_IDS = new Set<NavId>(["home", "boost", "protection", "settings"]);
+
+export function isSimpleRoute(id: NavId): boolean {
+  return SIMPLE_ROUTE_IDS.has(id);
+}
 
 export type NavChild = { id: NavId; label: string };
 export type SidebarEntry = {
@@ -76,24 +83,46 @@ export const sidebarSections: SidebarSection[] = [
   }
 ];
 
+export const simpleNavItems: { id: NavId; label: string }[] = [
+  { id: "home", label: "Home" },
+  { id: "boost", label: "Boost" },
+  { id: "protection", label: "Protection" },
+  { id: "settings", label: "Settings" }
+];
+
+export const advancedNavItems: NavChild[] = [
+  { id: "network-manager", label: "Network Manager" },
+  { id: "internet-bonding", label: "Internet Bonding (old)" },
+  { id: "traffic-analytics", label: "Traffic Analytics" },
+  { id: "speed-test", label: "Speed Test" },
+  { id: "benchmark-lab", label: "Benchmark Lab" },
+  { id: "security-overview", label: "Security Center" },
+  { id: "incident-response", label: "Incidents & Reports" },
+  { id: "ai-copilot", label: "AI Copilot" },
+  { id: "overview", label: "Network Overview" }
+];
+
 /** Flat route list retained for page titles, breadcrumbs and deep links. */
 export const navItems: { id: NavId; label: string; group: string }[] = [
-  { id: "overview", label: "Overview", group: "Network" },
-  { id: "network-manager", label: "Network Manager", group: "Network" },
-  { id: "internet-bonding", label: "Internet Bonding", group: "Network" },
-  { id: "traffic-analytics", label: "Traffic Analytics", group: "Diagnostics" },
-  { id: "speed-test", label: "Speed Test", group: "Diagnostics" },
-  { id: "benchmark-lab", label: "Benchmark Lab", group: "Diagnostics" },
-  { id: "security-overview", label: "Security Overview", group: "Security Center" },
-  { id: "threat-detection", label: "Threat Detection", group: "Security Center" },
-  { id: "threat-intelligence", label: "Threat Intelligence", group: "Security Center" },
-  { id: "endpoint-security", label: "Endpoint Security", group: "Security Center" },
-  { id: "dns-protection", label: "DNS Protection", group: "Security Center" },
-  { id: "ai-firewall", label: "AI Firewall", group: "Security Center" },
-  { id: "incident-response", label: "Incident Response", group: "Incidents & Reports" },
-  { id: "security-reports", label: "Security Reports", group: "Incidents & Reports" },
-  { id: "ai-copilot", label: "AI Copilot", group: "Intelligence" },
-  { id: "settings", label: "Settings", group: "System" }
+  { id: "home", label: "Home", group: "" },
+  { id: "boost", label: "Boost", group: "" },
+  { id: "protection", label: "Protection", group: "" },
+  { id: "overview", label: "Network Overview", group: "Advanced" },
+  { id: "network-manager", label: "Network Manager", group: "Advanced" },
+  { id: "internet-bonding", label: "Internet Bonding", group: "Advanced" },
+  { id: "traffic-analytics", label: "Traffic Analytics", group: "Advanced" },
+  { id: "speed-test", label: "Speed Test", group: "Advanced" },
+  { id: "benchmark-lab", label: "Benchmark Lab", group: "Advanced" },
+  { id: "security-overview", label: "Security Overview", group: "Advanced" },
+  { id: "threat-detection", label: "Threat Detection", group: "Advanced" },
+  { id: "threat-intelligence", label: "Threat Intelligence", group: "Advanced" },
+  { id: "endpoint-security", label: "Endpoint Security", group: "Advanced" },
+  { id: "dns-protection", label: "DNS Protection", group: "Advanced" },
+  { id: "ai-firewall", label: "AI Firewall", group: "Advanced" },
+  { id: "incident-response", label: "Incident Response", group: "Advanced" },
+  { id: "security-reports", label: "Security Reports", group: "Advanced" },
+  { id: "ai-copilot", label: "AI Copilot", group: "Advanced" },
+  { id: "settings", label: "Settings", group: "" }
 ];
 
 /** Returns the consolidated module that owns a route, when applicable. */
@@ -113,8 +142,8 @@ export function defaultRouteFor(parent: NavParentId): NavId {
 
 export type State = { active: NavId; setActive: (id: NavId) => void; sidebarCollapsed: boolean; toggleSidebar: () => void };
 export const useAppStore = create<State>((set) => ({
-  // Internet Bonding is the primary destination highlighted on launch.
-  active: "internet-bonding",
+  // First launch lands on Simple Mode Home screen.
+  active: "home",
   setActive: (active) => set({ active }),
   sidebarCollapsed: false,
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed }))

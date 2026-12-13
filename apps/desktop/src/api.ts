@@ -836,3 +836,38 @@ export async function setPeerEmergencyStop(stop: boolean): Promise<boolean> {
   return invokeNative<boolean>("set_peer_emergency_stop", { stop });
 }
 
+export type SystemProxyStatus = {
+  applied: boolean;
+  systemProxyEnabled: boolean;
+  hasPendingBackup: boolean;
+};
+
+export type UserPreferences = {
+  showAdvancedTools: boolean;
+  language: "en" | "hi" | string;
+};
+
+export async function getSystemProxyStatus(): Promise<SystemProxyStatus> {
+  return invokeNative<SystemProxyStatus>("get_system_proxy_status");
+}
+
+export async function setSystemProxyEnabled(enabled: boolean): Promise<SystemProxyStatus> {
+  return invokeNative<SystemProxyStatus>("set_system_proxy_enabled", { enabled });
+}
+
+export async function getWindowsAutostart(): Promise<boolean> {
+  return invokeNative<boolean>("get_windows_autostart");
+}
+
+export async function setWindowsAutostart(enabled: boolean): Promise<boolean> {
+  return invokeNative<boolean>("set_windows_autostart", { enabled });
+}
+
+export async function getUserPreferences(): Promise<UserPreferences> {
+  return invokeNative<UserPreferences>("get_user_preferences");
+}
+
+export async function setUserPreferences(preferences: UserPreferences): Promise<UserPreferences> {
+  return invokeNative<UserPreferences>("set_user_preferences", { preferences });
+}
+

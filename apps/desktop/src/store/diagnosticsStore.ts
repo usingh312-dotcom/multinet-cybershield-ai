@@ -9,8 +9,10 @@ import {
   getTrafficMonitorStatus,
   getTrafficSnapshot,
   getUsageProfile,
+  getUserPreferences,
   listNetworkInterfaces,
   setUsageProfile,
+  setUserPreferences,
   startSpeedTest,
   type BackendInterface,
   type BackendSpeedTestHistoryEntry,
@@ -19,7 +21,8 @@ import {
   type BackendTrafficSample,
   type BackendTrafficSnapshot,
   type StartSpeedTestRequest,
-  type UsageProfile
+  type UsageProfile,
+  type UserPreferences
 } from "../api";
 
 /** Loading phase of a diagnostics slice. */
@@ -78,10 +81,14 @@ export type DiagnosticsStore = {
   speedHistoryState: LoadState;
   speedHistoryError: DiagnosticsError | null;
 
-  // Mode A Usage Profile
+  // Mode A Usage Profile & Simple Mode preferences
   usageProfile: UsageProfile;
   usageProfileSaving: boolean;
   usageProfileError: DiagnosticsError | null;
+  showAdvancedTools: boolean;
+  language: string;
+  preferencesSaving: boolean;
+  preferencesError: DiagnosticsError | null;
 
   // Actions
   refreshInterfaces: () => Promise<void>;
@@ -95,6 +102,8 @@ export type DiagnosticsStore = {
   syncUsageProfile: (profile?: UsageProfile | null) => void;
   loadUsageProfile: () => Promise<void>;
   updateUsageProfile: (profile: UsageProfile) => Promise<UsageProfile | null>;
+  loadUserPreferences: () => Promise<void>;
+  updateUserPreferences: (next: Partial<UserPreferences>) => Promise<UserPreferences | null>;
 };
 
 export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
@@ -125,6 +134,10 @@ export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
   usageProfile: "download",
   usageProfileSaving: false,
   usageProfileError: null,
+  showAdvancedTools: false,
+  language: "en",
+  preferencesSaving: false,
+  preferencesError: null,
 
   refreshInterfaces: async () => {
     set({ interfacesState: "loading", interfacesError: null });
@@ -263,6 +276,53 @@ export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
       });
       return null;
     }
+  },
+
+  loadUserPreferences: async () => {
+    if (!get().nativeRuntime) return;
+    try {
+      const prefs = await getUserPreferences();
+      set({
+        showAdvancedTools: Boolean(prefs.showAdvancedTools),
+        language: prefs.language === "hi" ? "hi" : "en",
+        preferencesError: null
+      });
+    } catch (error) {
+      set({ preferencesError: toDiagnosticsError(error, "get_user_preferences") });
+    }
+  },
+
+  updateUserPreferences: async (next) => {
+    const payload: UserPreferences = {
+      showAdvancedTools: next.showAdvancedTools ?? get().showAdvancedTools,
+      language: next.language ?? get().language
+    };
+    set({
+      showAdvancedTools: payload.showAdvancedTools,
+      language: payload.language,
+      preferencesSaving: true,
+      preferencesError: null
+    });
+    if (!get().nativeRuntime) {
+      set({ preferencesSaving: false });
+      return payload;
+    }
+    try {
+      const saved = await setUserPreferences(payload);
+      set({
+        showAdvancedTools: Boolean(saved.showAdvancedTools),
+        language: saved.language,
+        preferencesSaving: false,
+        preferencesError: null
+      });
+      return saved;
+    } catch (error) {
+      set({
+        preferencesSaving: false,
+        preferencesError: toDiagnosticsError(error, "set_user_preferences")
+      });
+      return null;
+    }
   }
 }));
 
@@ -298,6 +358,10 @@ export function resetDiagnosticsStore(): void {
     speedHistoryError: null,
     usageProfile: "download",
     usageProfileSaving: false,
-    usageProfileError: null
+    usageProfileError: null,
+    showAdvancedTools: false,
+    language: "en",
+    preferencesSaving: false,
+    preferencesError: null
   });
 }

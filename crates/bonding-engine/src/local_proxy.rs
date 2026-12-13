@@ -51,6 +51,89 @@ const FAIR_EWMA_IDLE_HALF_LIFE_SECS: f64 = 2.0;
 /// Deterministic exploration cadence while the Adaptive Floor Guard is forcing single-link dispatch:
 /// every Nth forced flow (1 in 10) is sent to the other healthy path to keep its EWMA fresh.
 const FLOOR_GUARD_EXPLORE_EVERY_N: u64 = 10;
+const DOWNLOAD_FLOOR_RATIO: f64 = 0.95;
+const DOWNLOAD_EWMA_ALPHA: f64 = 0.45;
+const STREAMING_FLOOR_RATIO: f64 = 1.05;
+const STREAMING_FLOOR_GUARD_MIN_SAMPLES: u64 = 2;
+const STREAMING_PEAK_DECAY_HALF_LIFE_SECS: f64 = 20.0;
+const STREAMING_FLOOR_GUARD_EXPLORE_EVERY_N: u64 = 20;
+const STREAMING_EWMA_ALPHA: f64 = 0.35;
+const STREAMING_HOST_STICKY_SECS: u64 = 5;
+const STREAMING_HOST_STICKY_MAX_LOAD: usize = 4;
+
+/// Usage profile controlling how Mode A `Adaptive` tunes its floor guard, EWMA, jitter, and host affinity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageProfile {
+    /// Maximize combined throughput across parallel connections (identical to baseline Adaptive).
+    #[default]
+    #[serde(alias = "Download")]
+    Download,
+    /// Minimize video/call stalls via stricter floor guard, jitter penalty, and 5s host stickiness.
+    #[serde(alias = "Streaming")]
+    Streaming,
+}
+
+impl UsageProfile {
+    const fn floor_ratio(self) -> f64 {
+        match self {
+            Self::Download => DOWNLOAD_FLOOR_RATIO,
+            Self::Streaming => STREAMING_FLOOR_RATIO,
+        }
+    }
+
+    const fn floor_guard_min_samples(self) -> u64 {
+        match self {
+            Self::Download => FLOOR_GUARD_MIN_SAMPLES,
+            Self::Streaming => STREAMING_FLOOR_GUARD_MIN_SAMPLES,
+        }
+    }
+
+    const fn peak_decay_half_life_secs(self) -> f64 {
+        match self {
+            Self::Download => PEAK_DECAY_HALF_LIFE_SECS,
+            Self::Streaming => STREAMING_PEAK_DECAY_HALF_LIFE_SECS,
+        }
+    }
+
+    const fn explore_every_n(self) -> u64 {
+        match self {
+            Self::Download => FLOOR_GUARD_EXPLORE_EVERY_N,
+            Self::Streaming => STREAMING_FLOOR_GUARD_EXPLORE_EVERY_N,
+        }
+    }
+
+    const fn ewma_alpha(self) -> f64 {
+        match self {
+            Self::Download => DOWNLOAD_EWMA_ALPHA,
+            Self::Streaming => STREAMING_EWMA_ALPHA,
+        }
+    }
+}
+
+/// Timestamped record emitted whenever Mode A switches `UsageProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageProfileChangeRecord {
+    pub timestamp_ms: u64,
+    pub from_profile: UsageProfile,
+    pub to_profile: UsageProfile,
+}
+
+fn extract_target_host(target_dest: &str) -> Option<&str> {
+    let trimmed = target_dest.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        return rest.split(']').next().filter(|h| !h.is_empty());
+    }
+    match trimmed.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            Some(host)
+        }
+        _ => Some(trimmed),
+    }
+}
 
 /// Flow scheduling policy for Mode A local proxy connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -218,6 +301,12 @@ pub struct LocalProxyTelemetry {
     /// Total exploration flows dispatched to the non-best healthy path while the Floor Guard was active.
     #[serde(default)]
     pub floor_guard_explore_total: u64,
+    /// Active Mode A usage profile (`download` or `streaming`).
+    #[serde(default)]
+    pub usage_profile: UsageProfile,
+    /// Timestamped log of Mode A usage profile changes (most recent transitions).
+    #[serde(default)]
+    pub usage_profile_history: Vec<UsageProfileChangeRecord>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -231,13 +320,13 @@ struct PathThroughputState {
 }
 
 impl PathThroughputState {
-    /// Computes `peak_single_bps` exponentially decayed toward `target_bps` using
-    /// `PEAK_DECAY_HALF_LIFE_SECS`, returning `decayed.max(target_bps)`.
-    fn decayed_peak_toward(&self, target_bps: f64) -> f64 {
+    /// Computes `peak_single_bps` exponentially decayed toward `target_bps` using `half_life_secs`,
+    /// returning `decayed.max(target_bps)`.
+    fn decayed_peak_toward_with_half_life(&self, target_bps: f64, half_life_secs: f64) -> f64 {
         let decayed = match self.peak_updated_at {
             Some(prev_ts) => {
                 let decay =
-                    0.5_f64.powf(prev_ts.elapsed().as_secs_f64() / PEAK_DECAY_HALF_LIFE_SECS);
+                    0.5_f64.powf(prev_ts.elapsed().as_secs_f64() / half_life_secs.max(1.0));
                 self.peak_single_bps * decay + target_bps * (1.0 - decay)
             }
             None => target_bps,
@@ -245,9 +334,14 @@ impl PathThroughputState {
         decayed.max(target_bps)
     }
 
-    /// Updates `peak_single_bps` and `peak_updated_at` using the shared decay-then-max helper.
-    fn update_decayed_peak(&mut self, new_ewma: f64, now: Instant) {
-        self.peak_single_bps = self.decayed_peak_toward(new_ewma);
+    /// Updates `peak_single_bps` and `peak_updated_at` using `half_life_secs`.
+    fn update_decayed_peak_with_half_life(
+        &mut self,
+        new_ewma: f64,
+        now: Instant,
+        half_life_secs: f64,
+    ) {
+        self.peak_single_bps = self.decayed_peak_toward_with_half_life(new_ewma, half_life_secs);
         self.peak_updated_at = Some(now);
     }
 }
@@ -302,6 +396,8 @@ struct ProxyState {
     path_fair_state: HashMap<String, PathFairState>,
     path_window_samplers: HashMap<String, PathWindowSampler>,
     path_rtt_ms: HashMap<String, f64>,
+    path_rtt_jitter_ms: HashMap<String, f64>,
+    host_sticky_path: HashMap<String, (String, Instant)>,
     failover_records: Vec<FailoverRecord>,
     path_consecutive_failures: HashMap<String, u32>,
     path_consecutive_successes: HashMap<String, u32>,
@@ -315,6 +411,8 @@ struct ProxyState {
     /// Cumulative read-only telemetry: exploration flows sent to the other healthy path by the Floor Guard.
     floor_guard_explore_total: u64,
     scheduling_policy: ProxySchedulingPolicy,
+    usage_profile: UsageProfile,
+    usage_profile_history: Vec<UsageProfileChangeRecord>,
     recent_flow_diagnostics: Vec<FlowDiagnosticRecord>,
     completed_flow_spans: Vec<FlowExecutionSpan>,
     flow_dispatch_snapshots: HashMap<u64, DispatchSnapshot>,
@@ -339,6 +437,8 @@ impl ProxyState {
             path_fair_state: HashMap::new(),
             path_window_samplers: HashMap::new(),
             path_rtt_ms: HashMap::new(),
+            path_rtt_jitter_ms: HashMap::new(),
+            host_sticky_path: HashMap::new(),
             failover_records: Vec::new(),
             path_consecutive_failures: HashMap::new(),
             path_consecutive_successes: HashMap::new(),
@@ -348,6 +448,8 @@ impl ProxyState {
             floor_guard_forced_total: 0,
             floor_guard_explore_total: 0,
             scheduling_policy: ProxySchedulingPolicy::Adaptive,
+            usage_profile: UsageProfile::Download,
+            usage_profile_history: Vec::new(),
             recent_flow_diagnostics: Vec::new(),
             completed_flow_spans: Vec::new(),
             flow_dispatch_snapshots: HashMap::new(),
@@ -454,6 +556,8 @@ impl ProxyState {
         self.path_throughput.remove(path_id);
         self.path_fair_state.remove(path_id);
         self.path_rtt_ms.remove(path_id);
+        self.path_rtt_jitter_ms.remove(path_id);
+        self.host_sticky_path.retain(|_, (pid, _)| pid != path_id);
         if let Some(sampler) = self.path_window_samplers.get_mut(path_id) {
             sampler.shared_bytes.store(0, Ordering::Relaxed);
             sampler.window_started_at = if sampler.active_relays > 0 {
@@ -490,16 +594,20 @@ impl ProxyState {
         }
         let secs = elapsed.as_secs_f64().max(0.005);
         let inst_bps = ((bytes as f64 * 8.0) / secs).clamp(1_000.0, 20_000_000_000.0);
+        let profile = self.usage_profile;
+        let alpha = profile.ewma_alpha();
+        let min_samples = profile.floor_guard_min_samples();
+        let peak_half_life = profile.peak_decay_half_life_secs();
         let entry = self.path_throughput.entry(path_id.to_string()).or_default();
         let new_ewma = match entry.ewma_bps {
-            Some(prev) => 0.45 * inst_bps + 0.55 * prev,
+            Some(prev) => alpha * inst_bps + (1.0 - alpha) * prev,
             None => inst_bps,
         };
         entry.ewma_bps = Some(new_ewma);
         let now = Instant::now();
         entry.sample_count = entry.sample_count.saturating_add(1);
-        if entry.sample_count >= FLOOR_GUARD_MIN_SAMPLES {
-            entry.update_decayed_peak(new_ewma, now);
+        if entry.sample_count >= min_samples {
+            entry.update_decayed_peak_with_half_life(new_ewma, now, peak_half_life);
         }
         entry.last_sample_at = Some(now);
 
@@ -517,8 +625,23 @@ impl ProxyState {
             return;
         }
         let clamped = rtt_ms.clamp(1.0, 5000.0);
-        let entry = self.path_rtt_ms.entry(path_id.to_string()).or_insert(clamped);
-        *entry = 0.35 * clamped + 0.65 * *entry;
+        let prev_rtt = self.path_rtt_ms.get(path_id).copied();
+        let updated_rtt = match prev_rtt {
+            Some(prev) => {
+                let delta = (clamped - prev).abs();
+                let jitter = self
+                    .path_rtt_jitter_ms
+                    .entry(path_id.to_string())
+                    .or_insert(0.0);
+                *jitter = 0.35 * delta + 0.65 * *jitter;
+                0.35 * clamped + 0.65 * prev
+            }
+            None => {
+                self.path_rtt_jitter_ms.entry(path_id.to_string()).or_insert(0.0);
+                clamped
+            }
+        };
+        self.path_rtt_ms.insert(path_id.to_string(), updated_rtt);
     }
 
     fn effective_path_rtt_ms(&self, path: &WanPathRecord) -> f64 {
@@ -531,13 +654,35 @@ impl ProxyState {
     }
 
     fn effective_path_bps(&self, path: &WanPathRecord) -> f64 {
-        let state_factor = if path.state == PathHealth::Degraded { 0.5 } else { 1.0 };
         let rtt = self.effective_path_rtt_ms(path);
         let rtt_bias = if rtt > 0.0 {
             (100.0 / rtt.max(10.0)).clamp(0.5, 2.0)
         } else {
             1.0
         };
+        let (state_factor, failure_factor, jitter_factor) = match self.usage_profile {
+            UsageProfile::Download => {
+                let state_factor = if path.state == PathHealth::Degraded { 0.5 } else { 1.0 };
+                (state_factor, 1.0, 1.0)
+            }
+            UsageProfile::Streaming => {
+                let state_factor = if path.state == PathHealth::Degraded { 0.25 } else { 1.0 };
+                let fails = self
+                    .path_consecutive_failures
+                    .get(&path.path_id)
+                    .copied()
+                    .unwrap_or(0);
+                let failure_factor = if fails >= 1 { 0.5 } else { 1.0 };
+                let jitter_factor = self
+                    .path_rtt_jitter_ms
+                    .get(&path.path_id)
+                    .copied()
+                    .map(|jitter_ms| (1.0 - (jitter_ms / rtt.max(20.0)).min(0.5)).clamp(0.5, 1.0))
+                    .unwrap_or(1.0);
+                (state_factor, failure_factor, jitter_factor)
+            }
+        };
+        let combined_factor = state_factor * failure_factor * jitter_factor;
         if let Some(tp) = self.path_throughput.get(&path.path_id) {
             if let Some(ewma) = tp.ewma_bps {
                 let stale_weight = match tp.last_sample_at {
@@ -545,10 +690,28 @@ impl ProxyState {
                     _ => 1.0,
                 };
                 let blended = ewma * stale_weight + (COLD_START_DEFAULT_BPS * rtt_bias) * (1.0 - stale_weight);
-                return (blended * state_factor).max(50_000.0);
+                return (blended * combined_factor).max(50_000.0);
             }
         }
-        (COLD_START_DEFAULT_BPS * rtt_bias * state_factor).max(50_000.0)
+        (COLD_START_DEFAULT_BPS * rtt_bias * combined_factor).max(50_000.0)
+    }
+
+    fn record_host_sticky_target(&mut self, target_host: Option<&str>, path_id: &str) {
+        if self.usage_profile != UsageProfile::Streaming {
+            return;
+        }
+        let Some(host) = target_host.filter(|h| !h.is_empty()) else {
+            return;
+        };
+        if self.host_sticky_path.len() >= 256 {
+            let max_age = Duration::from_secs(STREAMING_HOST_STICKY_SECS);
+            self.host_sticky_path.retain(|_, (_, ts)| ts.elapsed() <= max_age);
+            if self.host_sticky_path.len() >= 256 {
+                self.host_sticky_path.clear();
+            }
+        }
+        self.host_sticky_path
+            .insert(host.to_string(), (path_id.to_string(), Instant::now()));
     }
 
     /// Effective EWMA for `BalancedEqualShare`: decays toward `0.0` while a path has zero
@@ -662,10 +825,20 @@ impl ProxyState {
     }
 
     /// Selects a primary and optional fallback path for a new TCP connection.
+    #[allow(dead_code)]
     fn select_path_from_candidates(
         &mut self,
         healthy_paths: &[WanPathRecord],
         workload_hint_bytes: Option<u64>,
+    ) -> (WanPathRecord, Option<WanPathRecord>) {
+        self.select_path_for_target(healthy_paths, workload_hint_bytes, None)
+    }
+
+    fn select_path_for_target(
+        &mut self,
+        healthy_paths: &[WanPathRecord],
+        workload_hint_bytes: Option<u64>,
+        target_host: Option<&str>,
     ) -> (WanPathRecord, Option<WanPathRecord>) {
         if healthy_paths.len() <= 1 || self.scheduling_policy == ProxySchedulingPolicy::RoundRobin {
             let idx = self.scheduler_round_robin_index % healthy_paths.len();
@@ -717,14 +890,19 @@ impl ProxyState {
             return (cold_path.clone(), fb);
         }
 
-        // Adaptive Floor Guard:
-        // - Inconclusive: if any path in `pool` has no sample or `last_sample_at` older than
+        // Adaptive Floor Guard (threshold, warmup, decay, and explore cadence follow UsageProfile):
+        // - Inconclusive: if any path in `pool` has fewer than `min_samples` or `last_sample_at` older than
         //   `FLOOR_GUARD_STALE_SECS`, reset `floor_guard_forced_count` and fall through to normal Adaptive.
-        // - Forcing single / Exploring: if all paths are fresh and `predicted_combined_bps < best_single_bps * 0.95`,
-        //   increment deterministic `floor_guard_forced_count`. Every `FLOOR_GUARD_EXPLORE_EVERY_N`-th forced
-        //   flow (1 in 10) explores the other healthy path so its EWMA stays fresh; the other 9 go to `best_path`.
-        // - Recovering: once `predicted_combined_bps >= best_single_bps * 0.95`, reset counter and resume normal Adaptive.
+        // - Forcing single / Exploring: if all paths are fresh and `predicted_combined_bps < best_single_bps * floor_ratio`,
+        //   increment deterministic `floor_guard_forced_count`. Every `explore_every_n`-th forced flow explores
+        //   the other healthy path so its EWMA stays fresh; the rest go to `best_path`.
+        // - Recovering: once `predicted_combined_bps >= best_single_bps * floor_ratio`, reset counter and resume normal Adaptive.
         if pool.len() >= 2 {
+            let profile = self.usage_profile;
+            let floor_ratio = profile.floor_ratio();
+            let min_samples = profile.floor_guard_min_samples();
+            let peak_half_life = profile.peak_decay_half_life_secs();
+            let explore_every_n = profile.explore_every_n();
             let stale_limit = Duration::from_secs(FLOOR_GUARD_STALE_SECS);
             let mut all_fresh = true;
             let mut predicted_combined_bps = 0.0_f64;
@@ -738,7 +916,7 @@ impl ProxyState {
                             all_fresh = false;
                             break;
                         };
-                        if tp.sample_count < FLOOR_GUARD_MIN_SAMPLES {
+                        if tp.sample_count < min_samples {
                             all_fresh = false;
                             break;
                         }
@@ -746,7 +924,8 @@ impl ProxyState {
                             all_fresh = false;
                             break;
                         }
-                        let single_peak = tp.decayed_peak_toward(ewma);
+                        let single_peak =
+                            tp.decayed_peak_toward_with_half_life(ewma, peak_half_life);
                         predicted_combined_bps += ewma;
                         if single_peak > best_single_bps {
                             best_single_bps = single_peak;
@@ -762,7 +941,7 @@ impl ProxyState {
 
             if all_fresh
                 && best_single_bps > 0.0
-                && predicted_combined_bps < best_single_bps * 0.95
+                && predicted_combined_bps < best_single_bps * floor_ratio
             {
                 if let Some(best_path) = best_single_path {
                     self.floor_guard_forced_count = self.floor_guard_forced_count.wrapping_add(1);
@@ -770,10 +949,7 @@ impl ProxyState {
                         .iter()
                         .copied()
                         .find(|p| p.path_id != best_path.path_id);
-                    if self
-                        .floor_guard_forced_count
-                        .is_multiple_of(FLOOR_GUARD_EXPLORE_EVERY_N)
-                    {
+                    if self.floor_guard_forced_count.is_multiple_of(explore_every_n) {
                         if let Some(explore) = other_path {
                             self.floor_guard_explore_total =
                                 self.floor_guard_explore_total.saturating_add(1);
@@ -785,6 +961,36 @@ impl ProxyState {
                 }
             } else {
                 self.floor_guard_forced_count = 0;
+            }
+        }
+
+        // Streaming same-host sticky affinity (only when Floor Guard does not force a single link).
+        if self.usage_profile == UsageProfile::Streaming {
+            if let Some(host) = target_host.filter(|h| !h.is_empty()) {
+                if let Some((sticky_path_id, sticky_at)) = self.host_sticky_path.get(host).cloned() {
+                    if sticky_at.elapsed() <= Duration::from_secs(STREAMING_HOST_STICKY_SECS) {
+                        if let Some(&sticky_path) = pool.iter().find(|p| p.path_id == sticky_path_id) {
+                            let fails = self
+                                .path_consecutive_failures
+                                .get(&sticky_path.path_id)
+                                .copied()
+                                .unwrap_or(0);
+                            if sticky_path.state != PathHealth::Degraded
+                                && fails == 0
+                                && self.effective_load(&sticky_path.path_id)
+                                    < STREAMING_HOST_STICKY_MAX_LOAD
+                            {
+                                let fb = pool
+                                    .iter()
+                                    .copied()
+                                    .find(|p| p.path_id != sticky_path.path_id)
+                                    .cloned();
+                                self.record_host_sticky_target(Some(host), &sticky_path.path_id);
+                                return (sticky_path.clone(), fb);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -814,6 +1020,7 @@ impl ProxyState {
             scored.sort_by(|a, b| a.0.total_cmp(&b.0));
             let sel = scored[0].1.clone();
             let fb = scored.get(1).map(|(_, p)| (*p).clone());
+            self.record_host_sticky_target(target_host, &sel.path_id);
             return (sel, fb);
         }
 
@@ -840,6 +1047,7 @@ impl ProxyState {
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         let sel = scored[0].1.clone();
         let fb = scored.get(1).map(|(_, p)| (*p).clone());
+        self.record_host_sticky_target(target_host, &sel.path_id);
         (sel, fb)
     }
 }
@@ -1057,6 +1265,39 @@ impl LocalProxyServer {
         s.floor_guard_forced_count = 0;
     }
 
+    /// Configures the Mode A usage profile (`Download` or `Streaming`).
+    /// Only new connections follow the updated profile; established TCP flows stay pinned.
+    pub async fn set_usage_profile(&self, profile: UsageProfile) -> UsageProfile {
+        let mut s = self.state.lock().await;
+        let prev = s.usage_profile;
+        s.usage_profile = profile;
+        s.floor_guard_forced_count = 0;
+        s.host_sticky_path.clear();
+        if prev != profile {
+            let timestamp_ms = crate::wan_registry::current_time_ms();
+            if s.usage_profile_history.len() >= 100 {
+                s.usage_profile_history.remove(0);
+            }
+            s.usage_profile_history.push(UsageProfileChangeRecord {
+                timestamp_ms,
+                from_profile: prev,
+                to_profile: profile,
+            });
+            info!(
+                timestamp_ms,
+                from = ?prev,
+                to = ?profile,
+                "Mode A usage profile changed (applies to new connections only)"
+            );
+        }
+        s.usage_profile
+    }
+
+    /// Returns the currently configured Mode A usage profile.
+    pub async fn usage_profile(&self) -> UsageProfile {
+        self.state.lock().await.usage_profile
+    }
+
     /// Benchmark-only: clears all adaptive/equal-share scheduler state (`path_throughput` including
     /// decayed peak data, `path_fair_state`, and floor-guard counters) so each benchmark trial starts
     /// clean. Do not call during normal user traffic.
@@ -1064,6 +1305,8 @@ impl LocalProxyServer {
         let mut s = self.state.lock().await;
         s.path_throughput.clear();
         s.path_fair_state.clear();
+        s.path_rtt_jitter_ms.clear();
+        s.host_sticky_path.clear();
         s.floor_guard_forced_count = 0;
         s.floor_guard_forced_total = 0;
         s.floor_guard_explore_total = 0;
@@ -1077,9 +1320,10 @@ impl LocalProxyServer {
         let clamped = throughput_bps.clamp(1_000.0, 20_000_000_000.0);
         let now = Instant::now();
         let mut s = self.state.lock().await;
+        let half_life = s.usage_profile.peak_decay_half_life_secs();
         let entry = s.path_throughput.entry(path_id.to_string()).or_default();
         entry.ewma_bps = Some(clamped);
-        entry.update_decayed_peak(clamped, now);
+        entry.update_decayed_peak_with_half_life(clamped, now, half_life);
         entry.sample_count = entry.sample_count.max(1);
         entry.last_sample_at = Some(now);
         let fair = s.path_fair_state.entry(path_id.to_string()).or_default();
@@ -1152,6 +1396,8 @@ impl LocalProxyServer {
             per_path_measured_bps,
             floor_guard_forced_total: s.floor_guard_forced_total,
             floor_guard_explore_total: s.floor_guard_explore_total,
+            usage_profile: s.usage_profile,
+            usage_profile_history: s.usage_profile_history.clone(),
         }
     }
 }
@@ -1656,6 +1902,8 @@ async fn dispatch_outbound_connection(
 ) -> Result<(WanPathRecord, TcpStream, bool), String> {
     let total_start = Instant::now();
 
+    let target_host = extract_target_host(target_dest);
+
     // 1. Select the best healthy physical WAN (either explicitly pinned or adaptive/round-robin)
     let (selected_path, fallback_path) = if let Some(target_idx) = pinned_if_index {
         let reg = registry.lock().await;
@@ -1748,11 +1996,11 @@ async fn dispatch_outbound_connection(
                 s.record_flow_diagnostic(diag);
                 return Err(err_msg);
             }
-            let (sel, fb) = s.select_path_from_candidates(&any_up, workload_hint_bytes);
+            let (sel, fb) = s.select_path_for_target(&any_up, workload_hint_bytes, target_host);
             s.note_dispatch(flow_id, &sel, workload_hint_bytes);
             (sel, fb)
         } else {
-            let (sel, fb) = s.select_path_from_candidates(&healthy_paths, workload_hint_bytes);
+            let (sel, fb) = s.select_path_for_target(&healthy_paths, workload_hint_bytes, target_host);
             s.note_dispatch(flow_id, &sel, workload_hint_bytes);
             (sel, fb)
         }
@@ -1809,6 +2057,7 @@ async fn dispatch_outbound_connection(
             }
             s.path_consecutive_failures.insert(selected_path.path_id.clone(), 0);
             s.record_connect_rtt(&selected_path.path_id, details.connect_latency_ms);
+            s.record_host_sticky_target(target_host, &selected_path.path_id);
             let total_dur = total_start.elapsed().as_secs_f64() * 1000.0;
             let primary_if_verified = details.getsockopt_readback == Some(selected_path.interface_index)
                 || !cfg!(windows)
@@ -1880,6 +2129,7 @@ async fn dispatch_outbound_connection(
                         }
                         s.path_consecutive_failures.insert(fb.path_id.clone(), 0);
                         s.record_connect_rtt(&fb.path_id, fb_details.connect_latency_ms);
+                        s.record_host_sticky_target(target_host, &fb.path_id);
                         let total_dur = total_start.elapsed().as_secs_f64() * 1000.0;
                         let fb_if_verified = fb_details.getsockopt_readback == Some(fb.interface_index)
                             || !cfg!(windows)
@@ -2917,5 +3167,205 @@ mod tests {
                 fair.debt_bytes
             );
         }
+    }
+
+    #[test]
+    fn download_profile_matches_baseline_adaptive_behavior() {
+        assert_eq!(UsageProfile::default(), UsageProfile::Download);
+        assert_eq!(
+            serde_json::from_str::<UsageProfile>("\"download\"").unwrap(),
+            UsageProfile::Download
+        );
+        assert_eq!(
+            serde_json::from_str::<UsageProfile>("\"Streaming\"").unwrap(),
+            UsageProfile::Streaming
+        );
+
+        let mut st = ProxyState::new();
+        assert_eq!(st.usage_profile, UsageProfile::Download);
+        assert_eq!(st.usage_profile.floor_ratio(), 0.95);
+        assert_eq!(st.usage_profile.floor_guard_min_samples(), 3);
+        assert_eq!(st.usage_profile.explore_every_n(), 10);
+        assert_eq!(st.usage_profile.ewma_alpha(), 0.45);
+
+        let wifi = test_path("wan-wifi", "Wi-Fi", 15.0, PathHealth::Healthy, true);
+        let eth = test_path("wan-eth2", "Ethernet 2", 30.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), eth.clone()];
+
+        // Establish 3 samples on both paths: wifi peak ~40 Mbps, current wifi ~36 Mbps + eth ~2 Mbps => 38 < 40 * 0.95 => Floor Guard forces wifi with 1-in-10 explore.
+        for _ in 0..3 {
+            st.record_throughput_sample("wan-wifi", 5_000_000, Duration::from_secs(1)); // 40 Mbps peak
+            st.record_throughput_sample("wan-eth2", 250_000, Duration::from_secs(1)); // 2 Mbps
+        }
+        // Drop wifi slightly so predicted_combined (~35.5) < best_single_peak (40) * 0.95 (38).
+        st.record_throughput_sample("wan-wifi", 3_500_000, Duration::from_secs(1));
+
+        let mut wifi_picks = 0usize;
+        let mut eth_picks = 0usize;
+        for _ in 0..20 {
+            let (sel, _) = st.select_path_for_target(&paths, Some(DEFAULT_FAIR_QUANTUM_BYTES), Some("cdn.example.com"));
+            if sel.path_id == "wan-wifi" {
+                wifi_picks += 1;
+            } else {
+                eth_picks += 1;
+            }
+        }
+        // Baseline Adaptive floor guard sends 1 in 10 forced picks to explore eth -> 18 wifi, 2 eth over 20 picks.
+        assert_eq!((wifi_picks, eth_picks), (18, 2));
+        assert_eq!(st.floor_guard_forced_total, 18);
+        assert_eq!(st.floor_guard_explore_total, 2);
+
+        // Switching to Download with target_host None vs Some(host) behaves identically (no host stickiness).
+        let a = st.select_path_for_target(&paths, None, Some("video.example.com")).0.path_id;
+        let b = st.select_path_from_candidates(&paths, None).0.path_id;
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn streaming_profile_stricter_floor_jitter_and_dead_path_zero() {
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let eth = test_path("wan-eth2", "Ethernet 2", 20.0, PathHealth::Healthy, true);
+
+        let mut dl = ProxyState::new();
+        dl.usage_profile = UsageProfile::Download;
+        let mut st = ProxyState::new();
+        st.usage_profile = UsageProfile::Streaming;
+
+        // With 2 samples where combined is 38.25 + 1.0 = 39.25 Mbps:
+        // Download requires 3 samples and uses 0.95 threshold, so Floor Guard stays off.
+        // Streaming requires 2 samples and uses 1.05 threshold (38.25 * 1.05 = 40.16 > 39.25), so Floor Guard activates!
+        for state_ref in [&mut dl, &mut st] {
+            state_ref.record_throughput_sample("wan-wifi", 5_000_000, Duration::from_secs(1)); // 40 Mbps
+            state_ref.record_throughput_sample("wan-wifi", 4_375_000, Duration::from_secs(1)); // 35 Mbps
+            state_ref.record_throughput_sample("wan-eth2", 125_000, Duration::from_secs(1)); // 1 Mbps
+            state_ref.record_throughput_sample("wan-eth2", 125_000, Duration::from_secs(1));
+        }
+
+        let paths = vec![wifi.clone(), eth.clone()];
+        let _ = dl.select_path_from_candidates(&paths, None);
+        assert_eq!(dl.floor_guard_forced_total, 0, "Download needs >=3 samples for floor guard");
+
+        for _ in 0..20 {
+            let _ = st.select_path_for_target(&paths, None, Some("stream.example.com"));
+        }
+        assert_eq!(st.floor_guard_forced_total, 19);
+        assert_eq!(st.floor_guard_explore_total, 1, "Streaming explores 1 in 20");
+
+        // Jitter + single failure penalty lowers effective_path_bps significantly in Streaming vs Download.
+        let mut jitter_st = ProxyState::new();
+        jitter_st.usage_profile = UsageProfile::Streaming;
+        jitter_st.record_throughput_sample("wan-wifi", 2_500_000, Duration::from_secs(1));
+        jitter_st.record_throughput_sample("wan-eth2", 2_500_000, Duration::from_secs(1));
+        for _ in 0..4 {
+            jitter_st.record_connect_rtt("wan-wifi", 25.0);
+        }
+        for rtt in [20.0, 180.0, 20.0, 180.0] {
+            jitter_st.record_connect_rtt("wan-eth2", rtt);
+        }
+        jitter_st.path_consecutive_failures.insert("wan-eth2".into(), 1);
+        let bps_wifi = jitter_st.effective_path_bps(&wifi);
+        let bps_eth = jitter_st.effective_path_bps(&eth);
+        assert!(
+            bps_wifi > bps_eth * 2.0,
+            "expected Streaming jitter + failure penalty to suppress wan-eth2 ({bps_eth:.0} vs {bps_wifi:.0})"
+        );
+
+        // Dead path receives 0% under Streaming as well.
+        let dead_eth = test_path("wan-eth2", "Ethernet 2", 20.0, PathHealth::Unhealthy, false);
+        let mut picks = 0usize;
+        for _ in 0..50 {
+            let healthy_only: Vec<WanPathRecord> = vec![wifi.clone(), dead_eth.clone()]
+                .into_iter()
+                .filter(|p| p.available && p.state != PathHealth::Unhealthy)
+                .collect();
+            let (sel, _) = jitter_st.select_path_for_target(&healthy_only, None, Some("hls.example.com"));
+            assert_eq!(sel.path_id, "wan-wifi");
+            picks += 1;
+        }
+        assert_eq!(picks, 50);
+    }
+
+    #[tokio::test]
+    async fn streaming_host_sticky_and_runtime_profile_switch_and_both_dead() {
+        // 1. Sticky affinity for consecutive Streaming requests to the same host, honoring load cap.
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let eth = test_path("wan-eth2", "Ethernet 2", 20.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), eth.clone()];
+
+        let mut st = ProxyState::new();
+        st.usage_profile = UsageProfile::Streaming;
+        // Equal healthy speeds >= floor so Floor Guard is inactive.
+        for _ in 0..3 {
+            st.record_throughput_sample("wan-wifi", 3_000_000, Duration::from_secs(1));
+            st.record_throughput_sample("wan-eth2", 3_000_000, Duration::from_secs(1));
+        }
+
+        let (first, _) = st.select_path_for_target(&paths, None, Some("cdn1.video.test"));
+        // Even with 1 active flow on the chosen path (< max load 4), consecutive same-host picks stay sticky.
+        st.per_path_active.insert(first.path_id.clone(), 1);
+        for _ in 0..3 {
+            let (next_pick, _) = st.select_path_for_target(&paths, None, Some("cdn1.video.test"));
+            assert_eq!(
+                next_pick.path_id, first.path_id,
+                "expected Streaming same-host request to stay sticky below load cap"
+            );
+        }
+        // Once active load hits STREAMING_HOST_STICKY_MAX_LOAD (4), scheduler spills new pick to the other healthy path.
+        st.per_path_active.insert(first.path_id.clone(), STREAMING_HOST_STICKY_MAX_LOAD);
+        let (spill_pick, _) = st.select_path_for_target(&paths, None, Some("cdn1.video.test"));
+        assert_ne!(
+            spill_pick.path_id, first.path_id,
+            "expected Streaming stickiness to yield once path reaches max sticky load"
+        );
+
+        // 2. Runtime set_usage_profile affects telemetry + logs switch while keeping proxy running & both-dead returning 5xx.
+        let cfg = LocalProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(5),
+            max_consecutive_failures: 3,
+            health_probe_interval: Duration::from_secs(60),
+            auto_discovery: false,
+        };
+        let mut reg = WanPathRegistry::new();
+        reg.insert_path_record(test_path("wan-wifi", "Wi-Fi", 15.0, PathHealth::Unhealthy, false));
+        reg.insert_path_record(test_path("wan-eth2", "Ethernet 2", 25.0, PathHealth::Unhealthy, false));
+        let registry = Arc::new(Mutex::new(reg));
+        let server = LocalProxyServer::new(cfg, Arc::clone(&registry));
+        assert_eq!(server.usage_profile().await, UsageProfile::Download);
+        server.set_usage_profile(UsageProfile::Streaming).await;
+        assert_eq!(server.usage_profile().await, UsageProfile::Streaming);
+
+        let telem = server.snapshot_telemetry().await;
+        assert_eq!(telem.usage_profile, UsageProfile::Streaming);
+        assert_eq!(telem.usage_profile_history.len(), 1);
+        assert_eq!(telem.usage_profile_history[0].from_profile, UsageProfile::Download);
+        assert_eq!(telem.usage_profile_history[0].to_profile, UsageProfile::Streaming);
+        assert!(telem.usage_profile_history[0].timestamp_ms > 0);
+
+        server.start().await.expect("start proxy");
+        let addr = server.bound_addr().await;
+        let mut client = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))
+            .await
+            .expect("connect should not hang")
+            .expect("connect to local proxy");
+        client
+            .write_all(b"CONNECT 1.1.1.1:443 HTTP/1.1\r\nHost: 1.1.1.1:443\r\n\r\n")
+            .await
+            .expect("write CONNECT");
+
+        let mut buf = [0u8; 512];
+        let n = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("proxy must not hang when both paths are dead under Streaming")
+            .expect("read proxy error response");
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 502")
+                || resp.starts_with("HTTP/1.1 503")
+                || resp.starts_with("HTTP/1.1 504"),
+            "expected clean 5xx error response under Streaming when both paths dead, got: {resp:?}"
+        );
+        server.stop();
     }
 }

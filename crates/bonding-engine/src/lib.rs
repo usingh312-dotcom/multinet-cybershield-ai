@@ -24,7 +24,8 @@ pub use data_plane::{parse_and_validate_ip_packet, ClientDataPlane, DataPlaneTel
 pub use local_proxy::{
     probe_wan_path_connectivity, BondingPolicy, FailoverRecord, FlowDiagnosticRecord,
     FlowExecutionSpan, LocalProxyConfig, LocalProxyServer, LocalProxyTelemetry, PathFairState,
-    ProxySchedulingPolicy, WanConnectivityProbeResult, DEFAULT_PROXY_ADDR,
+    ProxySchedulingPolicy, UsageProfile, UsageProfileChangeRecord, WanConnectivityProbeResult,
+    DEFAULT_PROXY_ADDR,
 };
 pub use path_manager::{PathConfig, PathHealth, PathId, PathManager, PathStats};
 pub use prober::{ProbeResult, WanProber};

@@ -8,7 +8,9 @@
 //!   cargo run --release -p bonding-engine --example mode_a_policy_benchmark -- \
 //!     --modes single_a --profile large --rounds 1 --duration-secs 8 --idle-secs 3 --output-tag plumbing
 
-use bonding_engine::local_proxy::{LocalProxyConfig, LocalProxyServer, ProxySchedulingPolicy};
+use bonding_engine::local_proxy::{
+    LocalProxyConfig, LocalProxyServer, ProxySchedulingPolicy, UsageProfile,
+};
 use bonding_engine::wan_registry::{WanPathRecord, WanPathRegistry, WanPolicy};
 use bonding_engine::PathHealth;
 use interface_discovery::discover_interfaces;
@@ -150,6 +152,7 @@ enum ExpectedUpstream {
 #[derive(Debug, Clone)]
 struct CliConfig {
     profile: Profile,
+    usage_profile: UsageProfile,
     workload: Workload,
     target_url: String,
     modes: Vec<TrialMode>,
@@ -174,6 +177,7 @@ fn print_help() {
            --mode <wifi-only|eth2-only|mode-a>   Single mode selector (shorthand for --modes)\n\
            --modes <csv>                         Comma-separated modes: single_a,single_b,adaptive,balanced_equal_share,round_robin (default: all)\n\
            --workload <single-conn|multi-conn|streaming>  Traffic workload (default: multi-conn)\n\
+           --usage-profile <download|streaming>  Mode A UsageProfile tuning (default: download)\n\
            --profile <small|large>               Chunk size for non-streaming workloads (small=524288 B, large=4194304 B; default: small)\n\
            --url <url>                           Configurable public HTTP(S) test endpoint (default: https://speed.cloudflare.com/__down)\n\
            --workers <n>                         Parallel workers for multi-conn workload (default: 8)\n\
@@ -192,6 +196,7 @@ fn print_help() {
 fn parse_cli() -> Result<CliConfig, String> {
     let mut cfg = CliConfig {
         profile: Profile::Small,
+        usage_profile: UsageProfile::Download,
         workload: Workload::MultiConn,
         target_url: TARGET_BASE_URL.to_string(),
         modes: TrialMode::ALL.to_vec(),
@@ -288,6 +293,19 @@ fn parse_cli() -> Result<CliConfig, String> {
                     }
                 };
                 cfg.modes = vec![mapped];
+                i += 2;
+            }
+            "--usage-profile" => {
+                let v = next_val(i)?;
+                cfg.usage_profile = match v {
+                    "download" => UsageProfile::Download,
+                    "streaming" => UsageProfile::Streaming,
+                    other => {
+                        return Err(format!(
+                            "invalid --usage-profile '{other}' (use download|streaming)"
+                        ))
+                    }
+                };
                 i += 2;
             }
             "--profile" => {
@@ -828,6 +846,7 @@ struct BenchmarkSummary {
     commit_hash: String,
     timestamp_unix_ms: u64,
     workload: String,
+    usage_profile: UsageProfile,
     target_url: String,
     profile: String,
     chunk_bytes: usize,
@@ -954,6 +973,7 @@ async fn run_single_trial(
     }
     set_registry_availability(registry, &enabled_ids).await;
     proxy.set_scheduling_policy(mode.policy()).await;
+    proxy.set_usage_profile(cfg.usage_profile).await;
     proxy.reset_scheduler_state_for_benchmark().await;
 
     let a_id = adapter_a.map(|a| a.path_id.as_str()).unwrap_or("");
@@ -1967,6 +1987,7 @@ async fn main() -> Result<(), String> {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
         workload: cfg.workload.as_str().to_string(),
+        usage_profile: cfg.usage_profile,
         target_url: cfg.target_url.clone(),
         profile: cfg.profile.as_str().to_string(),
         chunk_bytes: cfg.profile.chunk_bytes(),

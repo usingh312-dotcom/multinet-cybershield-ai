@@ -2105,11 +2105,20 @@ pub async fn start_local_proxy(
 #[tauri::command]
 pub async fn stop_local_proxy(
     state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
 ) -> Result<(), IpcError> {
-    let mut guard = lock(&state.local_proxy);
-    if let Some(server) = guard.take() {
+    let maybe_server = {
+        let mut guard = lock(&state.local_proxy);
+        guard.take()
+    };
+    if let Some(server) = maybe_server {
         server.stop();
     }
+    let _ = crate::os_settings::restore_system_proxy_with(
+        &crate::os_settings::WindowsRegistryBackend,
+        &pool,
+    )
+    .await;
     Ok(())
 }
 
@@ -2195,6 +2204,93 @@ pub async fn set_usage_profile(
         server.set_usage_profile(profile).await;
     }
     Ok(profile)
+}
+
+#[tauri::command]
+pub async fn get_system_proxy_status(
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<crate::os_settings::SystemProxyStatusDto, IpcError> {
+    crate::os_settings::get_system_proxy_status_with(
+        &crate::os_settings::WindowsRegistryBackend,
+        &pool,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_system_proxy_enabled(
+    enabled: bool,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<crate::os_settings::SystemProxyStatusDto, IpcError> {
+    if !enabled {
+        return crate::os_settings::restore_system_proxy_with(
+            &crate::os_settings::WindowsRegistryBackend,
+            &pool,
+        )
+        .await;
+    }
+
+    let endpoint = {
+        let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+        if let Some(server) = maybe_server {
+            if server.is_running() {
+                server.bound_addr().await.to_string()
+            } else {
+                crate::os_settings::DEFAULT_LOCAL_PROXY_ENDPOINT.to_string()
+            }
+        } else {
+            let _ = try_auto_start_proxy(&state, 10808).await;
+            let started = { lock(&state.local_proxy).as_ref().cloned() };
+            if let Some(s) = started {
+                s.bound_addr().await.to_string()
+            } else {
+                return Err(IpcError::internal(
+                    "Boost could not start before applying to this PC.",
+                ));
+            }
+        }
+    };
+
+    crate::os_settings::apply_system_proxy_with(
+        &crate::os_settings::WindowsRegistryBackend,
+        &pool,
+        &endpoint,
+        &now_rfc3339(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_windows_autostart() -> Result<bool, IpcError> {
+    crate::os_settings::get_windows_autostart_with(&crate::os_settings::WindowsRegistryBackend)
+}
+
+#[tauri::command]
+pub async fn set_windows_autostart(enabled: bool) -> Result<bool, IpcError> {
+    let exe_path = std::env::current_exe()
+        .map_err(|e| IpcError::internal(format!("cannot locate app executable: {e}")))?;
+    let exe_str = exe_path.to_string_lossy().into_owned();
+    crate::os_settings::set_windows_autostart_with(
+        &crate::os_settings::WindowsRegistryBackend,
+        enabled,
+        &exe_str,
+    )
+}
+
+#[tauri::command]
+pub async fn get_user_preferences(
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<crate::os_settings::UserPreferencesDto, IpcError> {
+    crate::os_settings::get_user_preferences(&pool).await
+}
+
+#[tauri::command]
+pub async fn set_user_preferences(
+    preferences: crate::os_settings::UserPreferencesDto,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<crate::os_settings::UserPreferencesDto, IpcError> {
+    crate::os_settings::set_user_preferences(&pool, preferences, &now_rfc3339()).await
 }
 
 /// Retrieves real-time telemetry from the Direct Local Multi-WAN Proxy.

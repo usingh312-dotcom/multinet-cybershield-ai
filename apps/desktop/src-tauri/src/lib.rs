@@ -7,6 +7,7 @@
 
 pub mod db;
 pub mod diagnostics;
+pub mod os_settings;
 
 use db::{DatabaseState, SqliteAuditSink};
 use security_policy::HumanApprovalPolicy;
@@ -224,6 +225,12 @@ pub fn build_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         diagnostics::get_local_proxy_status,
         diagnostics::get_usage_profile,
         diagnostics::set_usage_profile,
+        diagnostics::get_system_proxy_status,
+        diagnostics::set_system_proxy_enabled,
+        diagnostics::get_windows_autostart,
+        diagnostics::set_windows_autostart,
+        diagnostics::get_user_preferences,
+        diagnostics::set_user_preferences,
         diagnostics::test_wan_paths,
         diagnostics::run_mode_a_comparison_test,
         diagnostics::run_mode_a_sustained_test
@@ -257,6 +264,10 @@ pub fn run() {
                 &diagnostics,
                 &database_state,
             ));
+            let _ = tauri::async_runtime::block_on(os_settings::restore_system_proxy_with(
+                &os_settings::WindowsRegistryBackend,
+                &database_state,
+            ));
             diagnostics::spawn_traffic_monitor(
                 Arc::clone(&diagnostics),
                 database_state.pool.clone(),
@@ -278,6 +289,14 @@ pub fn run() {
                 let app = window.app_handle();
                 if let Some(diag) = app.try_state::<Arc<diagnostics::DiagnosticsState>>() {
                     diagnostics::shutdown_local_proxy(&diag);
+                }
+                if let Some(db) = app.try_state::<db::DatabaseState>() {
+                    let _ = tauri::async_runtime::block_on(
+                        os_settings::restore_system_proxy_with(
+                            &os_settings::WindowsRegistryBackend,
+                            &db,
+                        ),
+                    );
                 }
             }
         })

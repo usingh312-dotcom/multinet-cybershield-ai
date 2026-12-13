@@ -768,3 +768,33 @@ fn usage_profile_persists_and_updates_without_running_proxy() {
     .expect("app_settings read succeeds");
     assert_eq!(saved.as_deref(), Some("streaming"));
 }
+
+#[test]
+fn user_preferences_and_system_proxy_status_ipc_work_cleanly() {
+    let (_app, webview) = build_test_app();
+
+    let initial_prefs = invoke_ok(&webview, "get_user_preferences", json!({}));
+    assert_eq!(initial_prefs["showAdvancedTools"], false);
+    assert_eq!(initial_prefs["language"], "en");
+
+    let saved = invoke_ok(
+        &webview,
+        "set_user_preferences",
+        json!({
+            "preferences": {
+                "showAdvancedTools": true,
+                "language": "hi"
+            }
+        }),
+    );
+    assert_eq!(saved["showAdvancedTools"], true);
+    assert_eq!(saved["language"], "hi");
+
+    let fetched = invoke_ok(&webview, "get_user_preferences", json!({}));
+    assert_eq!(fetched["showAdvancedTools"], true);
+    assert_eq!(fetched["language"], "hi");
+
+    let sys_proxy = invoke_ok(&webview, "get_system_proxy_status", json!({}));
+    assert_eq!(sys_proxy["applied"], false);
+    assert_eq!(sys_proxy["hasPendingBackup"], false);
+}

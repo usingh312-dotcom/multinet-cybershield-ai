@@ -110,6 +110,14 @@ pub async fn set_app_setting(
     Ok(())
 }
 
+pub async fn delete_app_setting(state: &DatabaseState, key: &str) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM app_settings WHERE key = $1")
+        .bind(key)
+        .execute(&state.pool)
+        .await?;
+    Ok(())
+}
+
 /// Durable implementation of `audit_logger::AuditSink` writing every event into
 /// the `audit_logs` table before returning. No destination for discarded events
 /// exists: an insert failure is returned to the caller (the policy core maps it

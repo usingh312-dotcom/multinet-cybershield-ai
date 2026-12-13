@@ -314,6 +314,7 @@ export type BackendSpeedTestStatus = {
   progress: BackendSpeedTestProgress | null;
   report: BackendSpeedTestReport | null;
   error: string | null;
+  usageProfile?: UsageProfile;
 };
 
 /** `diagnostics::SpeedTestHistoryDto` */
@@ -331,6 +332,7 @@ export type BackendSpeedTestHistoryEntry = {
   durationMs: number;
   startedAt: string;
   completedAt: string;
+  usageProfile?: UsageProfile;
 };
 
 /** `diagnostics::StartSpeedTestRequest` */
@@ -530,7 +532,21 @@ export type LocalProxyTelemetry = {
   recentFlowDiagnostics?: FlowDiagnosticRecord[];
   floorGuardForcedTotal?: number;
   floorGuardExploreTotal?: number;
+  usageProfile?: UsageProfile;
+  usageProfileHistory?: UsageProfileChangeRecord[];
 };
+
+export type UsageProfile = "download" | "streaming";
+
+export type UsageProfileChangeRecord = {
+  timestampMs: number;
+  fromProfile: UsageProfile;
+  toProfile: UsageProfile;
+};
+
+export function formatUsageProfileLabel(profile?: UsageProfile | null): string {
+  return profile === "streaming" ? "Streaming" : "Download";
+}
 
 export type WanPathTestStatus = "passed" | "failed" | "unavailable";
 
@@ -574,6 +590,14 @@ export async function resetLocalProxySchedulerState(): Promise<void> {
   return invokeNative<void>("reset_local_proxy_scheduler_state");
 }
 
+export async function getUsageProfile(): Promise<UsageProfile> {
+  return invokeNative<UsageProfile>("get_usage_profile");
+}
+
+export async function setUsageProfile(profile: UsageProfile): Promise<UsageProfile> {
+  return invokeNative<UsageProfile>("set_usage_profile", { profile });
+}
+
 export async function stopLocalProxy(): Promise<void> {
   return invokeNative<void>("stop_local_proxy");
 }
@@ -595,6 +619,7 @@ export type RunModeAComparisonOptions = {
   sustainedBytesPerRequest?: number;
   sustainedConcurrency?: number;
   runFourRequestRegression?: boolean;
+  usageProfile?: UsageProfile;
 };
 
 export type ModeAComparisonAdapter = {
@@ -707,6 +732,7 @@ export type ModeAComparisonReport = {
   verdictDetail: string;
   dualRunPerAdapterTraffic: ModeAAdapterTraffic[];
   totalPerAdapterTraffic: ModeAAdapterTraffic[];
+  usageProfile?: UsageProfile;
 };
 
 export async function runModeAComparisonTest(

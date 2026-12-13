@@ -1,10 +1,13 @@
 import { useState } from "react";
 import { navItems, useAppStore } from "../store/appStore";
+import { useDiagnosticsStore } from "../store/diagnosticsStore";
+import { formatUsageProfileLabel } from "../api";
 import { IconButton, SearchInput } from "./ui/widgets";
 import { IconBell, IconPanelLeft, IconUser } from "./ui/icons";
 
 export function ApplicationHeader() {
   const { active, toggleSidebar } = useAppStore();
+  const usageProfile = useDiagnosticsStore((s) => s.usageProfile);
   const [query, setQuery] = useState("");
   const item = navItems.find((n) => n.id === active);
   const group = item?.group ?? "";
@@ -21,6 +24,20 @@ export function ApplicationHeader() {
       </nav>
 
       <div className="ml-auto flex items-center gap-2.5">
+        <div
+          aria-label={`Active Mode A usage profile: ${formatUsageProfileLabel(usageProfile)}`}
+          className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700"
+        >
+          <span
+            className={
+              usageProfile === "streaming"
+                ? "h-1.5 w-1.5 rounded-full bg-cyan-500"
+                : "h-1.5 w-1.5 rounded-full bg-blue-600"
+            }
+            aria-hidden="true"
+          />
+          <span>Profile: {formatUsageProfileLabel(usageProfile)}</span>
+        </div>
         <div className="hidden lg:block">
           <SearchInput value={query} onChange={setQuery} placeholder="Search anything..." />
         </div>

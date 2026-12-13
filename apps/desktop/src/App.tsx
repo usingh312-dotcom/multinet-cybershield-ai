@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect } from "react";
 import { useSystemStore } from "./store/systemStore";
+import { useDiagnosticsStore } from "./store/diagnosticsStore";
 import { type NavId, navItems, useAppStore } from "./store/appStore";
 import { AppLayout } from "./components/AppLayout";
 import { PageContainer, PageHeader } from "./components/ui/structure";
@@ -46,8 +47,12 @@ function PageFallback() {
 export default function App() {
   const { active } = useAppStore();
   const refresh = useSystemStore((s) => s.refresh);
+  const loadUsageProfile = useDiagnosticsStore((s) => s.loadUsageProfile);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+    void loadUsageProfile();
+  }, [refresh, loadUsageProfile]);
 
   return (
     <AppLayout>

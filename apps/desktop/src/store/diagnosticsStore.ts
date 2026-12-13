@@ -8,7 +8,9 @@ import {
   getTrafficHistory,
   getTrafficMonitorStatus,
   getTrafficSnapshot,
+  getUsageProfile,
   listNetworkInterfaces,
+  setUsageProfile,
   startSpeedTest,
   type BackendInterface,
   type BackendSpeedTestHistoryEntry,
@@ -16,7 +18,8 @@ import {
   type BackendTrafficMonitorStatus,
   type BackendTrafficSample,
   type BackendTrafficSnapshot,
-  type StartSpeedTestRequest
+  type StartSpeedTestRequest,
+  type UsageProfile
 } from "../api";
 
 /** Loading phase of a diagnostics slice. */
@@ -75,6 +78,11 @@ export type DiagnosticsStore = {
   speedHistoryState: LoadState;
   speedHistoryError: DiagnosticsError | null;
 
+  // Mode A Usage Profile
+  usageProfile: UsageProfile;
+  usageProfileSaving: boolean;
+  usageProfileError: DiagnosticsError | null;
+
   // Actions
   refreshInterfaces: () => Promise<void>;
   refreshTraffic: () => Promise<void>;
@@ -84,6 +92,9 @@ export type DiagnosticsStore = {
   pollSpeedTest: (id: string) => Promise<void>;
   cancelCurrentSpeedTest: () => Promise<void>;
   refreshSpeedHistory: () => Promise<void>;
+  syncUsageProfile: (profile?: UsageProfile | null) => void;
+  loadUsageProfile: () => Promise<void>;
+  updateUsageProfile: (profile: UsageProfile) => Promise<UsageProfile | null>;
 };
 
 export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
@@ -110,6 +121,10 @@ export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
   speedHistory: [],
   speedHistoryState: "idle",
   speedHistoryError: null,
+
+  usageProfile: "download",
+  usageProfileSaving: false,
+  usageProfileError: null,
 
   refreshInterfaces: async () => {
     set({ interfacesState: "loading", interfacesError: null });
@@ -217,6 +232,37 @@ export const useDiagnosticsStore = create<DiagnosticsStore>((set, get) => ({
         speedHistoryError: toDiagnosticsError(error, "get_speed_test_history")
       });
     }
+  },
+
+  syncUsageProfile: (profile) => {
+    if (profile === "download" || profile === "streaming") {
+      set({ usageProfile: profile });
+    }
+  },
+
+  loadUsageProfile: async () => {
+    if (!get().nativeRuntime) return;
+    try {
+      const profile = await getUsageProfile();
+      set({ usageProfile: profile, usageProfileError: null });
+    } catch (error) {
+      set({ usageProfileError: toDiagnosticsError(error, "get_usage_profile") });
+    }
+  },
+
+  updateUsageProfile: async (profile) => {
+    set({ usageProfileSaving: true, usageProfileError: null });
+    try {
+      const saved = await setUsageProfile(profile);
+      set({ usageProfile: saved, usageProfileSaving: false, usageProfileError: null });
+      return saved;
+    } catch (error) {
+      set({
+        usageProfileSaving: false,
+        usageProfileError: toDiagnosticsError(error, "set_usage_profile")
+      });
+      return null;
+    }
   }
 }));
 
@@ -249,6 +295,9 @@ export function resetDiagnosticsStore(): void {
     speedError: null,
     speedHistory: [],
     speedHistoryState: "idle",
-    speedHistoryError: null
+    speedHistoryError: null,
+    usageProfile: "download",
+    usageProfileSaving: false,
+    usageProfileError: null
   });
 }

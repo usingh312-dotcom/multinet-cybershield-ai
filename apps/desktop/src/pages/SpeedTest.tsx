@@ -8,7 +8,7 @@ import { EmptyState } from "../components/ui/feedback";
 import { IconShield, IconSpeed } from "../components/ui/icons";
 import { useNativeRuntime, useSystemStore } from "../store/systemStore";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
-import { getBondingStatus, getLocalProxyStatus, type BackendBondingStatus, type BackendInterface, type BackendSpeedTestReport, type LocalProxyTelemetry } from "../api";
+import { formatUsageProfileLabel, getBondingStatus, getLocalProxyStatus, type BackendBondingStatus, type BackendInterface, type BackendSpeedTestReport, type LocalProxyTelemetry } from "../api";
 import { formatMbps, formatMs, formatPercent, formatTimestamp } from "../lib/format";
 import { normalizeUiError } from "../lib/errorUtils";
 
@@ -113,7 +113,9 @@ export default function SpeedTestPage() {
     refreshSpeedHistory,
     runSpeedTest,
     pollSpeedTest,
-    cancelCurrentSpeedTest
+    cancelCurrentSpeedTest,
+    usageProfile: activeUsageProfile,
+    syncUsageProfile
   } = useDiagnosticsStore();
 
   const [serverUrl, setServerUrl] = useState(DEFAULT_SERVER_URL);
@@ -128,12 +130,17 @@ export default function SpeedTestPage() {
     void refreshSpeedHistory();
     if (nativeRuntime) {
       void getBondingStatus().then(setBondingStatus).catch(() => {});
-      void getLocalProxyStatus().then(setLocalProxyStatus).catch(() => {});
+      void getLocalProxyStatus()
+        .then((status) => {
+          setLocalProxyStatus(status);
+          syncUsageProfile(status.usageProfile);
+        })
+        .catch(() => {});
     }
     return () => {
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
     };
-  }, [refreshInterfaces, refreshSpeedHistory, nativeRuntime]);
+  }, [refreshInterfaces, refreshSpeedHistory, syncUsageProfile, nativeRuntime]);
 
   const isBondingOperational = bondingStatus?.state === "CONNECTED";
 
@@ -233,6 +240,11 @@ export default function SpeedTestPage() {
   const progress = speedStatus?.progress ?? null;
   // If running, do not retain previous report; if completed/idle with activeReport, use that; otherwise fallback to latestHistory
   const currentReport = running ? null : (activeReport ?? latestHistory);
+  const displayedProfile = running
+    ? activeUsageProfile
+    : activeReport
+      ? (speedStatus?.usageProfile ?? activeUsageProfile)
+      : (latestHistory?.usageProfile ?? activeUsageProfile);
 
   const stageStates = useMemo(() => {
     const current = stageKey(progress?.stage);
@@ -268,6 +280,9 @@ export default function SpeedTestPage() {
       <span key="iface" className="font-mono text-ink-secondary">
         {entry.interfaceLocalIp ?? entry.interfaceId ?? "—"}
       </span>,
+      <Badge key="profile" tone={entry.usageProfile === "streaming" ? "accent" : "neutral"}>
+        {formatUsageProfileLabel(entry.usageProfile)}
+      </Badge>,
       <span key="down" className="font-mono">{formatMbps(entry.downloadMbps)}</span>,
       <span key="up" className="font-mono">{formatMbps(entry.uploadMbps)}</span>,
       <span key="ping" className="font-mono">{formatMs(entry.pingMs)}</span>,
@@ -338,6 +353,13 @@ export default function SpeedTestPage() {
                 : "No completed measurement yet. Click Start Test to begin."
             }
           />
+
+          <div className="flex w-full max-w-3xl items-center justify-between gap-2">
+            <span className="text-xs font-medium text-ink-secondary">Measured Result</span>
+            <Badge tone={displayedProfile === "streaming" ? "accent" : "neutral"}>
+              Profile: {formatUsageProfileLabel(displayedProfile)}
+            </Badge>
+          </div>
 
           {/* 5-Metric Row directly below Speedometer: Download, Upload, Latency, Jitter, Packet Loss */}
           <div className="grid w-full max-w-3xl grid-cols-2 gap-2.5 sm:grid-cols-5">
@@ -429,7 +451,7 @@ export default function SpeedTestPage() {
         <SectionHeader title="Test history" description="Recent verified speed test records." />
         <div className="rounded-xl2 border border-charcoal-600 bg-elevated shadow-panel">
           <InterfaceUsageTable
-            headers={["Date", "Interface", "Download", "Upload", "Ping", "Status"]}
+            headers={["Date", "Interface", "Profile", "Download", "Upload", "Ping", "Status"]}
             rows={historyRows}
             emptyState={
               <EmptyState
@@ -490,6 +512,7 @@ export default function SpeedTestPage() {
                       <div>Observed IP: {(currentReport as BackendSpeedTestReport).serverObservedClientIp}</div>
                     )}
                     <div>Bound adapter: {currentReport.interfaceLocalIp ?? "default route"}</div>
+                    <div>Usage profile: {formatUsageProfileLabel(displayedProfile)}</div>
                     <div>Duration: {currentReport.durationMs} ms</div>
                     <div>Started: {formatTimestamp(currentReport.startedAt)}</div>
                     <div>Completed: {formatTimestamp(currentReport.completedAt)}</div>

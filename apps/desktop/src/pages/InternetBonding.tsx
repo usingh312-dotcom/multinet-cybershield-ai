@@ -3,7 +3,9 @@ import { PageContainer } from "../components/ui/structure";
 import { Badge, Button, IntegrationNotice } from "../components/ui/controls";
 import { type StatusVariation } from "../components/ui/feedback";
 import { useNativeRuntime } from "../store/systemStore";
+import { useDiagnosticsStore } from "../store/diagnosticsStore";
 import {
+  formatUsageProfileLabel,
   getBondingStatus,
   getLocalProxyStatus,
   getSpeedTestHistory,
@@ -26,6 +28,7 @@ import {
   type LocalProxyTelemetry,
   type ModeAComparisonReport,
   type ModeASustainedReport,
+  type UsageProfile,
   type WanPathTestResult,
   type WanPathTestStatus,
 } from "../api";
@@ -366,6 +369,10 @@ const STALE_TELEMETRY_THRESHOLD_MS = 10_000;
 
 export default function InternetBondingPage() {
   const { isTauri: nativeRuntime, previewMessage } = useNativeRuntime();
+  const usageProfile = useDiagnosticsStore((s) => s.usageProfile);
+  const usageProfileSaving = useDiagnosticsStore((s) => s.usageProfileSaving);
+  const updateUsageProfile = useDiagnosticsStore((s) => s.updateUsageProfile);
+  const syncUsageProfile = useDiagnosticsStore((s) => s.syncUsageProfile);
 
   const [bondingMode, setBondingMode] = useState<"DIRECT_PROXY" | "RELAY_TUNNEL">("DIRECT_PROXY");
 
@@ -511,6 +518,7 @@ export default function InternetBondingPage() {
         const proxy = proxyRes.value;
         setProxyTelemetry(proxy);
         setProxyError(null);
+        syncUsageProfile(proxy.usageProfile);
 
         if (!proxy.isRunning) {
           clearProxySessionSamples();
@@ -588,7 +596,7 @@ export default function InternetBondingPage() {
     } finally {
       setRefreshing(false);
     }
-  }, [clearProxySessionSamples, nativeRuntime]);
+  }, [clearProxySessionSamples, nativeRuntime, syncUsageProfile]);
 
   useEffect(() => {
     void refreshData();
@@ -825,6 +833,28 @@ export default function InternetBondingPage() {
     }
   };
 
+  const handleSelectUsageProfile = async (nextProfile: UsageProfile) => {
+    if (!nativeRuntime) {
+      setToast(previewMessage);
+      return;
+    }
+    if (nextProfile === usageProfile || usageProfileSaving) {
+      return;
+    }
+    const saved = await updateUsageProfile(nextProfile);
+    if (saved) {
+      setToast(
+        proxyTelemetry?.isRunning
+          ? `Usage profile set to ${formatUsageProfileLabel(saved)} — applies to new connections.`
+          : `Usage profile saved: ${formatUsageProfileLabel(saved)}.`
+      );
+      await refreshData();
+    } else {
+      const storeErr = useDiagnosticsStore.getState().usageProfileError;
+      setToast(`Failed to update usage profile${storeErr ? `: ${storeErr.reason}` : "."}`);
+    }
+  };
+
   const handleRunModeAComparison = async () => {
     if (!nativeRuntime) {
       setToast(previewMessage);
@@ -841,6 +871,7 @@ export default function InternetBondingPage() {
         bytesPerStream: 2 * 1024 * 1024,
         streamsPerStage: 4,
         runFourRequestRegression: true,
+        usageProfile,
       });
       setComparisonReport(report);
       setToast(`Mode A speed test complete: ${report.verdictLabel}`);
@@ -1686,6 +1717,65 @@ export default function InternetBondingPage() {
               </div>
             </div>
 
+            {/* Mode A Usage Profile Selector (Download / Streaming) */}
+            <div className="mt-3 rounded-xl border border-charcoal-600/80 bg-field/40 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-ink-primary">Usage profile</div>
+                <Badge tone={usageProfile === "streaming" ? "accent" : "neutral"}>
+                  Active: {formatUsageProfileLabel(usageProfile)}
+                </Badge>
+              </div>
+              <div
+                role="radiogroup"
+                aria-label="Usage profile"
+                className="mt-2 grid gap-2 sm:grid-cols-2"
+              >
+                {(
+                  [
+                    {
+                      id: "download" as const,
+                      label: "Download",
+                      helper: "Best speed for downloads and large files.",
+                    },
+                    {
+                      id: "streaming" as const,
+                      label: "Streaming",
+                      helper: "Smoother video and calls, may reduce peak speed.",
+                    },
+                  ] as const
+                ).map((option) => {
+                  const selected = usageProfile === option.id;
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={!nativeRuntime || usageProfileSaving}
+                      onClick={() => void handleSelectUsageProfile(option.id)}
+                      className={cn(
+                        "rounded-lg border px-3 py-2 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan/60 disabled:cursor-not-allowed disabled:opacity-60",
+                        selected
+                          ? "border-accent-blue bg-accent-blue/15 text-ink-primary shadow-sm"
+                          : "border-charcoal-600 bg-surface text-ink-secondary hover:border-charcoal-500 hover:text-ink-primary"
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold">{option.label}</span>
+                        {selected && (
+                          <span className="text-[10px] font-medium text-accent-cyan">Selected</span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-ink-secondary">{option.helper}</p>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-[11px] text-ink-muted">
+                Single-file downloads use one connection and run at the speed of one link; speed gain applies to multiple connections.
+              </p>
+            </div>
+
             {/* Live Throughput, Download/Upload, and Chart ONLY when session traffic has been observed */}
             {(appTrafficPhase === "running_active" || appTrafficPhase === "running_idle") && (
               <div className="mt-3 grid items-center gap-4 border-t border-charcoal-600/80 pt-3 md:grid-cols-[116px_1fr]">
@@ -1923,6 +2013,9 @@ export default function InternetBondingPage() {
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-semibold text-ink-primary">Mode A speed comparison</h2>
+                  <Badge tone={(comparisonReport?.usageProfile ?? usageProfile) === "streaming" ? "accent" : "neutral"} className="rounded-full">
+                    Profile: {formatUsageProfileLabel(comparisonReport?.usageProfile ?? usageProfile)}
+                  </Badge>
                   <Badge
                     tone={
                       comparisonRunning

@@ -133,60 +133,62 @@ export default function BoostPage() {
   const speedSummary = report ? renderSimpleSpeedSummary(report) : null;
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 p-6 md:p-8 text-base text-slate-800">
+    <div className="mx-auto max-w-4xl space-y-4 p-5 md:p-6 text-base text-slate-800">
       {/* Card 1: Best for preference + Honest note */}
-      <section className="rounded-3xl border border-slate-200 bg-white p-6 md:p-7 shadow-sm space-y-4">
+      <section className="rounded-3xl border border-slate-200 bg-white p-5 md:p-6 shadow-sm space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">Boost</h1>
-            <p className="mt-1 text-base text-slate-600">
+            <p className="mt-0.5 text-base text-slate-600">
               Choose what matters most right now and test your combined speed.
             </p>
           </div>
-        </div>
-
-        <div className="pt-2">
-          <div className="mb-2.5 text-sm font-semibold text-slate-700">Best for:</div>
-          <div
-            role="radiogroup"
-            aria-label="Best for"
-            className="inline-flex rounded-2xl border border-slate-200 bg-slate-100 p-1.5"
-          >
-            {(
-              [
-                { id: "download" as const, label: "Downloads" },
-                { id: "streaming" as const, label: "Video" },
-              ] as const
-            ).map((option) => {
-              const selected = usageProfile === option.id;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  disabled={!nativeRuntime || usageProfileSaving}
-                  onClick={() => void handleSelectBestFor(option.id)}
-                  className={cn(
-                    "rounded-xl px-5 py-2.5 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
-                    selected
-                      ? "bg-white text-blue-700 shadow-sm"
-                      : "text-slate-600 hover:text-slate-900"
-                  )}
-                >
-                  {option.label}
-                </button>
-              );
-            })}
+          <div>
+            <div className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-slate-500">
+              Best for:
+            </div>
+            <div
+              role="radiogroup"
+              aria-label="Best for"
+              className="inline-flex rounded-2xl border border-slate-200 bg-slate-100 p-1"
+            >
+              {(
+                [
+                  { id: "download" as const, label: "Downloads" },
+                  { id: "streaming" as const, label: "Video" },
+                ] as const
+              ).map((option) => {
+                const selected = usageProfile === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={!nativeRuntime || usageProfileSaving}
+                    onClick={() => void handleSelectBestFor(option.id)}
+                    className={cn(
+                      "rounded-xl px-4 py-2 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
+                      selected
+                        ? "bg-white text-blue-700 shadow-sm"
+                        : "text-slate-600 hover:text-slate-900"
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <p className="mt-2.5 text-sm text-slate-500">
-            {usageProfile === "download"
-              ? "Focuses on top speed for downloads and large files."
-              : "Focuses on smooth video playback and calls."}
-          </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+        <p className="text-sm text-slate-500">
+          {usageProfile === "download"
+            ? "Focuses on top speed for downloads and large files."
+            : "Focuses on smooth video playback and calls."}
+        </p>
+
+        <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-700">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>Some apps may not use Boost. Single-file downloads use one connection.</span>
             <button
@@ -209,9 +211,9 @@ export default function BoostPage() {
       </section>
 
       {/* Card 2: Test my speed + Card 3: Apply to my PC */}
-      <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
-        <section className="flex flex-col justify-between rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
-          <div className="space-y-2">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+        <section className="flex flex-col justify-between rounded-3xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+          <div className="space-y-1.5">
             <h2 className="text-lg font-bold text-slate-900">Check your real speed</h2>
             <p className="text-base text-slate-600">
               Measures one network first, then compares it with Boost enabled.
@@ -238,15 +240,15 @@ export default function BoostPage() {
               type="button"
               disabled={!nativeRuntime || testing}
               onClick={() => void handleTestMySpeed()}
-              className="w-full rounded-2xl bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] px-5 py-3.5 text-base font-semibold text-white shadow-sm transition hover:brightness-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55"
+              className="w-full rounded-2xl bg-blue-600 bg-gradient-to-r from-blue-600 to-sky-500 px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55"
             >
               {testing ? "Testing speed…" : "Test my speed"}
             </button>
           </div>
         </section>
 
-        <section className="flex flex-col justify-between rounded-3xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
-          <div className="space-y-2">
+        <section className="flex flex-col justify-between rounded-3xl border border-slate-200 bg-white p-5 shadow-sm space-y-3">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-lg font-bold text-slate-900">Apply to my PC</h2>
               <span

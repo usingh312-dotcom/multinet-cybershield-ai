@@ -3,7 +3,7 @@ import { cn } from "../../lib/cn";
 import { IconInfo } from "./icons";
 
 const variants = {
-  primary: "border-transparent bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-[0_4px_14px_rgba(37,99,235,0.24)] hover:brightness-105 focus:brightness-105",
+  primary: "border-transparent bg-blue-600 bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-[0_4px_14px_rgba(37,99,235,0.24)] hover:bg-blue-700 focus:bg-blue-700",
   secondary: "border-slate-200 bg-white text-slate-700 shadow-sm hover:bg-slate-50 focus:bg-slate-50",
   ghost: "border-transparent bg-transparent text-slate-600 hover:bg-slate-100 hover:text-blue-600 focus:text-blue-600",
   danger: "border-red-200 bg-red-50 text-red-700 hover:bg-red-100 focus:bg-red-100"

@@ -159,7 +159,7 @@ export default function HomePage() {
                 "min-w-[210px] rounded-2xl px-7 py-4 text-lg font-semibold shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55",
                 isRunning
                   ? "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50"
-                  : "bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white hover:brightness-105"
+                  : "bg-blue-600 bg-gradient-to-r from-blue-600 to-sky-500 text-white hover:bg-blue-700"
               )}
             >
               {toggling

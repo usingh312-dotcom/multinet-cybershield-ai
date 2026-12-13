@@ -120,7 +120,7 @@ export function ApplicationSidebar() {
                   className={cn(
                     "flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-[15px] font-medium transition",
                     isActive
-                      ? "bg-gradient-to-r from-[#2563EB] to-[#0EA5E9] text-white shadow-[0_6px_16px_rgba(37,99,235,0.26)]"
+                      ? "bg-blue-600 bg-gradient-to-r from-blue-600 to-sky-500 text-white shadow-[0_6px_16px_rgba(37,99,235,0.26)]"
                       : "text-slate-700 hover:bg-slate-100/90 hover:text-slate-900 focus:bg-slate-100",
                     sidebarCollapsed && "justify-center px-0"
                   )}

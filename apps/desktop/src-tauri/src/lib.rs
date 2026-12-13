@@ -222,6 +222,8 @@ pub fn build_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         diagnostics::set_local_proxy_policy,
         diagnostics::reset_local_proxy_scheduler_state,
         diagnostics::get_local_proxy_status,
+        diagnostics::get_usage_profile,
+        diagnostics::set_usage_profile,
         diagnostics::test_wan_paths,
         diagnostics::run_mode_a_comparison_test,
         diagnostics::run_mode_a_sustained_test
@@ -251,6 +253,10 @@ pub fn run() {
             let policy =
                 HumanApprovalPolicy::new(SqliteAuditSink::new(database_state.pool.clone()));
             let diagnostics = Arc::new(diagnostics::DiagnosticsState::new());
+            let _ = tauri::async_runtime::block_on(diagnostics::load_persisted_usage_profile(
+                &diagnostics,
+                &database_state,
+            ));
             diagnostics::spawn_traffic_monitor(
                 Arc::clone(&diagnostics),
                 database_state.pool.clone(),

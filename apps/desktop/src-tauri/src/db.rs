@@ -80,6 +80,36 @@ pub async fn database_status(state: &DatabaseState) -> Result<DbStatus, DbError>
     })
 }
 
+pub async fn get_app_setting(state: &DatabaseState, key: &str) -> Result<Option<String>, DbError> {
+    let row = sqlx::query("SELECT value FROM app_settings WHERE key = $1")
+        .bind(key)
+        .fetch_optional(&state.pool)
+        .await?;
+    Ok(match row {
+        Some(r) => Some(r.try_get("value")?),
+        None => None,
+    })
+}
+
+pub async fn set_app_setting(
+    state: &DatabaseState,
+    key: &str,
+    value: &str,
+    updated_at: &str,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO app_settings (key, value, updated_at) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(updated_at)
+    .execute(&state.pool)
+    .await?;
+    Ok(())
+}
+
 /// Durable implementation of `audit_logger::AuditSink` writing every event into
 /// the `audit_logs` table before returning. No destination for discarded events
 /// exists: an insert failure is returned to the caller (the policy core maps it
@@ -183,8 +213,8 @@ mod tests {
         let state = initialize_database(&data_dir).await.unwrap();
         let status = database_status(&state).await.unwrap();
 
-        assert_eq!(status.migrations_applied, 3);
-        assert_eq!(status.latest_version, Some(3));
+        assert_eq!(status.migrations_applied, 4);
+        assert_eq!(status.latest_version, Some(4));
         assert!(status.foreign_keys_enabled);
         assert!(state.db_file.ends_with(DB_FILE));
 
@@ -227,7 +257,7 @@ mod tests {
             .fetch_one(&state.pool)
             .await
             .unwrap();
-        assert_eq!(tables.try_get::<i64, _>("n").unwrap(), 19);
+        assert_eq!(tables.try_get::<i64, _>("n").unwrap(), 20);
 
         state.pool.close().await;
         let _ = std::fs::remove_dir_all(&data_dir);

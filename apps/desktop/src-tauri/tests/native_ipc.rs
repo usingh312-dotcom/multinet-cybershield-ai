@@ -99,8 +99,8 @@ fn database_status_command_reports_applied_migrations() {
     let (_app, webview) = build_test_app();
     let response = invoke_ok(&webview, "get_database_status", json!({}));
 
-    assert_eq!(response["migrations_applied"], 3);
-    assert_eq!(response["latest_version"], 3);
+    assert_eq!(response["migrations_applied"], 4);
+    assert_eq!(response["latest_version"], 4);
     assert_eq!(response["foreign_keys_enabled"], true);
     assert!(
         response["db_file"]
@@ -517,6 +517,7 @@ async fn execute_mode_a_comparison_validates_inputs_and_records_unpinned_failure
                 sustained_bytes_per_request: Some(32_768),
                 sustained_concurrency: Some(4),
                 run_four_request_regression: Some(false),
+                usage_profile: None,
             },
         ),
         Some(reg),
@@ -549,6 +550,7 @@ async fn live_mode_a_comparison_against_cloudflare() {
                 sustained_bytes_per_request: Some(256 * 1024),
                 sustained_concurrency: Some(8),
                 run_four_request_regression: Some(true),
+                usage_profile: None,
             },
         ),
         None,
@@ -740,4 +742,29 @@ async fn live_mode_a_sustained_30s_benchmark() {
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     assert_eq!(report.adaptive.trials.len(), 3);
     assert_eq!(report.pinned_simultaneous.trials.len(), 3);
+}
+
+#[test]
+fn usage_profile_persists_and_updates_without_running_proxy() {
+    let (app, webview) = build_test_app();
+
+    let initial = invoke_ok(&webview, "get_usage_profile", json!({}));
+    assert_eq!(initial, "download");
+
+    let updated = invoke_ok(&webview, "set_usage_profile", json!({ "profile": "streaming" }));
+    assert_eq!(updated, "streaming");
+
+    let fetched = invoke_ok(&webview, "get_usage_profile", json!({}));
+    assert_eq!(fetched, "streaming");
+
+    let proxy_status = invoke_ok(&webview, "get_local_proxy_status", json!({}));
+    assert_eq!(proxy_status["usageProfile"], "streaming");
+
+    let db_state = app.state::<DatabaseState>();
+    let saved = tauri::async_runtime::block_on(db::get_app_setting(
+        &db_state,
+        "mode_a_usage_profile",
+    ))
+    .expect("app_settings read succeeds");
+    assert_eq!(saved.as_deref(), Some("streaming"));
 }

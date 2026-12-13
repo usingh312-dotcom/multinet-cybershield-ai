@@ -148,6 +148,7 @@ pub struct DiagnosticsState {
     pub bonding: Mutex<bonding_engine::ConnectionManager>,
     pub peer_trust_store: Mutex<peer_share::TrustStore>,
     pub local_proxy: Mutex<Option<Arc<bonding_engine::LocalProxyServer>>>,
+    active_usage_profile: Mutex<bonding_engine::UsageProfile>,
 }
 
 impl DiagnosticsState {
@@ -160,7 +161,16 @@ impl DiagnosticsState {
             bonding: Mutex::new(bonding_engine::ConnectionManager::new()),
             peer_trust_store: Mutex::new(peer_share::TrustStore::new()),
             local_proxy: Mutex::new(None),
+            active_usage_profile: Mutex::new(bonding_engine::UsageProfile::Download),
         }
+    }
+
+    pub fn active_usage_profile(&self) -> bonding_engine::UsageProfile {
+        *lock(&self.active_usage_profile)
+    }
+
+    pub fn set_cached_usage_profile(&self, profile: bonding_engine::UsageProfile) {
+        *lock(&self.active_usage_profile) = profile;
     }
 
     /// Number of speed-test runs currently tracked in memory.
@@ -623,6 +633,7 @@ struct SpeedTestRun {
     cancel: AtomicBool,
     progress: Mutex<Option<SpeedTestProgress>>,
     outcome: Mutex<SpeedTestOutcome>,
+    usage_profile: Mutex<bonding_engine::UsageProfile>,
 }
 
 #[derive(Debug, Default)]
@@ -655,6 +666,7 @@ pub struct SpeedTestStatusDto {
     pub progress: Option<SpeedTestProgress>,
     pub report: Option<SpeedTestReport>,
     pub error: Option<String>,
+    pub usage_profile: bonding_engine::UsageProfile,
 }
 
 #[derive(Debug, Serialize)]
@@ -673,6 +685,7 @@ pub struct SpeedTestHistoryDto {
     pub duration_ms: i64,
     pub started_at: String,
     pub completed_at: String,
+    pub usage_profile: bonding_engine::UsageProfile,
 }
 
 fn validate_speed_request(request: &StartSpeedTestRequest) -> Result<SpeedTestConfig, IpcError> {
@@ -758,7 +771,11 @@ pub async fn start_speed_test(
 ) -> Result<String, IpcError> {
     let config = validate_speed_request(&request)?;
     let id = uuid::Uuid::new_v4().to_string();
-    let run = Arc::new(SpeedTestRun::default());
+    let run_profile = state.active_usage_profile();
+    let run = Arc::new(SpeedTestRun {
+        usage_profile: Mutex::new(run_profile),
+        ..Default::default()
+    });
     let interface_id = request.interface_id.clone();
 
     {
@@ -1072,12 +1089,13 @@ pub async fn start_speed_test(
         match report {
             Ok(report) => {
                 let created_at = now_rfc3339();
+                let run_profile = *lock(&task_run.usage_profile);
                 let insert = sqlx::query(
                     "INSERT INTO speed_test_results \
                      (id, server_url, server_name, server_observed_client_ip, interface_id, interface_local_ip, \
                       download_mbps, upload_mbps, ping_ms, jitter_ms, loss_pct, download_bytes, upload_bytes, \
-                      ping_samples, ping_received, duration_ms, started_at, completed_at, created_at) \
-                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+                      ping_samples, ping_received, duration_ms, started_at, completed_at, created_at, usage_profile) \
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)",
                 )
                 .bind(&task_id)
                 .bind(&report.server_url)
@@ -1098,6 +1116,7 @@ pub async fn start_speed_test(
                 .bind(&report.started_at)
                 .bind(&report.completed_at)
                 .bind(created_at)
+                .bind(usage_profile_as_str(run_profile))
                 .execute(&db)
                 .await;
                 if let Err(error) = insert {
@@ -1145,6 +1164,7 @@ pub fn get_speed_test_status(
         SpeedTestOutcome::Failed(message) => ("failed", None, Some(message.clone())),
         SpeedTestOutcome::Cancelled => ("cancelled", None, None),
     };
+    let usage_profile = *lock(&run.usage_profile);
     drop(outcome);
     Ok(SpeedTestStatusDto {
         id,
@@ -1152,6 +1172,7 @@ pub fn get_speed_test_status(
         progress,
         report,
         error,
+        usage_profile,
     })
 }
 
@@ -1174,7 +1195,7 @@ pub async fn get_speed_test_history(
 ) -> Result<Vec<SpeedTestHistoryDto>, IpcError> {
     let rows = sqlx::query(
         "SELECT id, server_url, server_name, interface_id, interface_local_ip, download_mbps, \
-                upload_mbps, ping_ms, jitter_ms, loss_pct, duration_ms, started_at, completed_at \
+                upload_mbps, ping_ms, jitter_ms, loss_pct, duration_ms, started_at, completed_at, usage_profile \
          FROM speed_test_results ORDER BY completed_at DESC LIMIT 100",
     )
     .fetch_all(&pool.pool)
@@ -1183,6 +1204,7 @@ pub async fn get_speed_test_history(
 
     let mut results = Vec::with_capacity(rows.len());
     for row in rows.iter() {
+        let profile_raw: String = row.try_get("usage_profile").map_err(db_read)?;
         results.push(SpeedTestHistoryDto {
             id: row.try_get("id").map_err(db_read)?,
             server_url: row.try_get("server_url").map_err(db_read)?,
@@ -1197,6 +1219,7 @@ pub async fn get_speed_test_history(
             duration_ms: row.try_get("duration_ms").map_err(db_read)?,
             started_at: row.try_get("started_at").map_err(db_read)?,
             completed_at: row.try_get("completed_at").map_err(db_read)?,
+            usage_profile: parse_usage_profile_str(&profile_raw),
         });
     }
     Ok(results)
@@ -1895,6 +1918,44 @@ pub struct LocalProxyTelemetryDto {
     pub recent_flow_diagnostics: Vec<bonding_engine::FlowDiagnosticRecord>,
     pub floor_guard_forced_total: u64,
     pub floor_guard_explore_total: u64,
+    pub usage_profile: bonding_engine::UsageProfile,
+    pub usage_profile_history: Vec<bonding_engine::UsageProfileChangeRecord>,
+}
+
+const USAGE_PROFILE_SETTING_KEY: &str = "mode_a_usage_profile";
+
+fn usage_profile_as_str(profile: bonding_engine::UsageProfile) -> &'static str {
+    match profile {
+        bonding_engine::UsageProfile::Download => "download",
+        bonding_engine::UsageProfile::Streaming => "streaming",
+    }
+}
+
+fn parse_usage_profile_str(raw: &str) -> bonding_engine::UsageProfile {
+    if raw.trim().eq_ignore_ascii_case("streaming") {
+        bonding_engine::UsageProfile::Streaming
+    } else {
+        bonding_engine::UsageProfile::Download
+    }
+}
+
+pub async fn load_persisted_usage_profile(
+    state: &Arc<DiagnosticsState>,
+    pool: &crate::db::DatabaseState,
+) -> Result<bonding_engine::UsageProfile, IpcError> {
+    let saved = crate::db::get_app_setting(pool, USAGE_PROFILE_SETTING_KEY)
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?;
+    let profile = saved
+        .as_deref()
+        .map(parse_usage_profile_str)
+        .unwrap_or_else(|| state.active_usage_profile());
+    state.set_cached_usage_profile(profile);
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.set_usage_profile(profile).await;
+    }
+    Ok(profile)
 }
 
 impl From<bonding_engine::LocalProxyTelemetry> for LocalProxyTelemetryDto {
@@ -1922,6 +1983,8 @@ impl From<bonding_engine::LocalProxyTelemetry> for LocalProxyTelemetryDto {
             recent_flow_diagnostics: t.recent_flow_diagnostics,
             floor_guard_forced_total: t.floor_guard_forced_total,
             floor_guard_explore_total: t.floor_guard_explore_total,
+            usage_profile: t.usage_profile,
+            usage_profile_history: t.usage_profile_history,
         }
     }
 }
@@ -1962,6 +2025,8 @@ pub async fn try_auto_start_proxy(state: &Arc<DiagnosticsState>, port: u16) -> R
     };
 
     let server = Arc::new(bonding_engine::LocalProxyServer::new(config, registry_arc));
+    let active_profile = state.active_usage_profile();
+    server.set_usage_profile(active_profile).await;
     server.start().await.map_err(|e| e.to_string())?;
 
     {
@@ -2022,6 +2087,8 @@ pub async fn start_local_proxy(
     };
 
     let server = Arc::new(bonding_engine::LocalProxyServer::new(config, registry_arc));
+    let active_profile = state.active_usage_profile();
+    server.set_usage_profile(active_profile).await;
     server.start().await.map_err(|e| IpcError::internal(e))?;
 
     let telemetry = server.snapshot_telemetry().await;
@@ -2090,6 +2157,46 @@ pub async fn reset_local_proxy_scheduler_state(
     Ok(())
 }
 
+/// Returns the persisted Mode A usage profile (`download` or `streaming`).
+#[tauri::command]
+pub async fn get_usage_profile(
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<bonding_engine::UsageProfile, IpcError> {
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        let profile = server.usage_profile().await;
+        state.set_cached_usage_profile(profile);
+        return Ok(profile);
+    }
+    load_persisted_usage_profile(&state, &pool).await
+}
+
+/// Persists and applies the Mode A usage profile (`download` or `streaming`).
+/// Only new proxy connections use the updated profile; established flows stay pinned.
+#[tauri::command]
+pub async fn set_usage_profile(
+    profile: bonding_engine::UsageProfile,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<bonding_engine::UsageProfile, IpcError> {
+    crate::db::set_app_setting(
+        &pool,
+        USAGE_PROFILE_SETTING_KEY,
+        usage_profile_as_str(profile),
+        &now_rfc3339(),
+    )
+    .await
+    .map_err(|e| IpcError::database_unavailable(e.to_string()))?;
+
+    state.set_cached_usage_profile(profile);
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.set_usage_profile(profile).await;
+    }
+    Ok(profile)
+}
+
 /// Retrieves real-time telemetry from the Direct Local Multi-WAN Proxy.
 #[tauri::command]
 pub async fn get_local_proxy_status(
@@ -2127,6 +2234,8 @@ pub async fn get_local_proxy_status(
             recent_flow_diagnostics: Vec::new(),
             floor_guard_forced_total: 0,
             floor_guard_explore_total: 0,
+            usage_profile: state.active_usage_profile(),
+            usage_profile_history: Vec::new(),
         })
     }
 }
@@ -2276,7 +2385,7 @@ pub async fn test_wan_paths(
     Ok(results)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunModeAComparisonRequest {
     pub server_url: Option<String>,
@@ -2287,6 +2396,8 @@ pub struct RunModeAComparisonRequest {
     pub sustained_bytes_per_request: Option<u64>,
     pub sustained_concurrency: Option<usize>,
     pub run_four_request_regression: Option<bool>,
+    #[serde(default)]
+    pub usage_profile: Option<bonding_engine::UsageProfile>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2409,6 +2520,7 @@ pub struct ModeAComparisonReportDto {
     pub verdict_detail: String,
     pub dual_run_per_adapter_traffic: Vec<ModeAAdapterTrafficDto>,
     pub total_per_adapter_traffic: Vec<ModeAAdapterTrafficDto>,
+    pub usage_profile: bonding_engine::UsageProfile,
 }
 
 fn merged_interval_union_ms(intervals: &[(u64, u64)], clip_start: u64, clip_end: u64) -> f64 {
@@ -3082,6 +3194,10 @@ pub async fn execute_mode_a_comparison(
     request: Option<RunModeAComparisonRequest>,
     registry_override: Option<bonding_engine::WanPathRegistry>,
 ) -> Result<ModeAComparisonReportDto, IpcError> {
+    let usage_profile = request
+        .as_ref()
+        .and_then(|r| r.usage_profile)
+        .unwrap_or(bonding_engine::UsageProfile::Download);
     let server_url = request
         .as_ref()
         .and_then(|r| r.server_url.as_deref())
@@ -3273,6 +3389,7 @@ pub async fn execute_mode_a_comparison(
             repeats,
         )
         .await?;
+        acc_adaptive.proxy.set_usage_profile(usage_profile).await;
 
         // Interleave trials across Pinned Simultaneous, Round-Robin, and Adaptive
         // to control for temporal network variance while keeping each proxy isolated.
@@ -3343,6 +3460,7 @@ pub async fn execute_mode_a_comparison(
                 1,
             )
             .await?;
+            ad4_runner.proxy.set_usage_profile(usage_profile).await;
             for (path_id, bps) in &measured_adaptive_bps {
                 ad4_runner.proxy.seed_path_throughput_sample(path_id, *bps).await;
             }
@@ -3566,6 +3684,7 @@ pub async fn execute_mode_a_comparison(
         verdict_detail,
         dual_run_per_adapter_traffic,
         total_per_adapter_traffic,
+        usage_profile,
     })
 }
 
@@ -3574,10 +3693,14 @@ pub async fn execute_mode_a_comparison(
 /// returning measured Mbps and exact per-adapter proxy traffic attribution.
 #[tauri::command]
 pub async fn run_mode_a_comparison_test(
-    _state: tauri::State<'_, Arc<DiagnosticsState>>,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
     request: Option<RunModeAComparisonRequest>,
 ) -> Result<ModeAComparisonReportDto, IpcError> {
-    execute_mode_a_comparison(request, None).await
+    let mut resolved = request.unwrap_or_default();
+    if resolved.usage_profile.is_none() {
+        resolved.usage_profile = Some(state.active_usage_profile());
+    }
+    execute_mode_a_comparison(Some(resolved), None).await
 }
 
 #[derive(Debug, Clone, Deserialize)]

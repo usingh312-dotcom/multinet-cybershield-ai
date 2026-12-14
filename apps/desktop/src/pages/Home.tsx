@@ -143,6 +143,21 @@ export default function HomePage() {
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
               {statusVisual.headline}
             </h1>
+            {isRunning && proxyStatus?.boostPaused && (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
+                {proxyStatus.boostPauseReason ?? "Boost paused: no gain right now"}
+                {proxyStatus.boostPauseRetryInSecs ? ` · Retrying automatically in ${proxyStatus.boostPauseRetryInSecs}s` : ""}
+              </div>
+            )}
+            {proxyStatus?.phoneBlocked100 ? (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
+                Phone data limit reached (100%). Using Wi-Fi only to protect your phone plan.
+              </div>
+            ) : proxyStatus?.phoneWarn80 ? (
+              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+                Phone data usage is at {Math.round(proxyStatus.phoneUsagePct ?? 80)}% of your limit.
+              </div>
+            ) : null}
             {!nativeRuntime && (
               <p className="text-base text-slate-600">
                 Open the desktop app to connect your networks and turn on Boost.

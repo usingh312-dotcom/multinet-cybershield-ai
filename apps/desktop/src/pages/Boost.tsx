@@ -1,10 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  clearBoostPause,
   getLocalProxyStatus,
+  getReliabilitySettings,
   getSystemProxyStatus,
+  listNetworkInterfaces,
   runModeAComparisonTest,
   setSystemProxyEnabled,
+  type LocalProxyTelemetry,
   type ModeAComparisonReport,
+  type ReliabilitySettings,
   type SystemProxyStatus,
   type UsageProfile,
 } from "../api";
@@ -62,19 +67,40 @@ export default function BoostPage() {
   const [pcStatus, setPcStatus] = useState<SystemProxyStatus | null>(null);
   const [pcBusy, setPcBusy] = useState(false);
   const [pcError, setPcError] = useState<string | null>(null);
+  const [boostTelemetry, setBoostTelemetry] = useState<LocalProxyTelemetry | null>(null);
+  const [reliability, setReliability] = useState<ReliabilitySettings | null>(null);
+  const [hasPhoneLink, setHasPhoneLink] = useState(false);
+  const [pendingLargePhoneConfirm, setPendingLargePhoneConfirm] = useState(false);
 
   const refreshPcStatus = useCallback(async () => {
     if (!nativeRuntime) return;
-    const [statusRes, boostRes] = await Promise.allSettled([
+    const [statusRes, boostRes, relRes, ifRes] = await Promise.allSettled([
       getSystemProxyStatus(),
       getLocalProxyStatus(),
+      getReliabilitySettings(),
+      listNetworkInterfaces(),
     ]);
     if (statusRes.status === "fulfilled") {
       setPcStatus(statusRes.value);
       setPcError(null);
     }
     if (boostRes.status === "fulfilled") {
+      setBoostTelemetry(boostRes.value);
       syncUsageProfile(boostRes.value.usageProfile);
+    }
+    if (relRes.status === "fulfilled") {
+      setReliability(relRes.value);
+    }
+    if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
+      const phoneUp = ifRes.value.some(
+        (iface) =>
+          iface.isUp &&
+          iface.isPhysical &&
+          (/rndis|usb|tether|cellular|wwan|mobile|ethernet 2/i.test(
+            `${iface.name} ${iface.description}`
+          ))
+      );
+      setHasPhoneLink(phoneUp);
     }
   }, [nativeRuntime, syncUsageProfile]);
 
@@ -112,12 +138,18 @@ export default function BoostPage() {
     }
   };
 
-  const handleToggleApplyPc = async () => {
+  const handleToggleApplyPc = async (confirmedLargePhone = false) => {
     if (!nativeRuntime || pcBusy) return;
+    const next = !(pcStatus?.applied ?? false);
+    const blocked = Boolean(boostTelemetry?.phoneBlocked100);
+    if (next && hasPhoneLink && !blocked && !confirmedLargePhone) {
+      setPendingLargePhoneConfirm(true);
+      return;
+    }
+    setPendingLargePhoneConfirm(false);
     setPcBusy(true);
     setPcError(null);
     try {
-      const next = !(pcStatus?.applied ?? false);
       const updated = await setSystemProxyEnabled(next);
       setPcStatus(updated);
     } catch (err) {
@@ -127,6 +159,12 @@ export default function BoostPage() {
     } finally {
       setPcBusy(false);
     }
+  };
+
+  const handleClearPause = async () => {
+    if (!nativeRuntime) return;
+    await clearBoostPause();
+    await refreshPcStatus();
   };
 
   const appliedToPc = Boolean(pcStatus?.applied);
@@ -201,13 +239,67 @@ export default function BoostPage() {
             </button>
           </div>
           {learnMoreOpen && (
-            <p className="mt-2 border-t border-slate-200 pt-2 text-sm leading-relaxed text-slate-600">
-              Web browsers and download managers open several connections at once, so they can use
-              both networks together. A single-file transfer with only one connection stays on a
-              single network so the file does not stall mid-way.
-            </p>
+            <div className="mt-2 space-y-2 border-t border-slate-200 pt-2 text-sm leading-relaxed text-slate-600">
+              <p>
+                Web browsers and download managers open several connections at once, so they can use
+                both networks together. A single-file transfer with only one connection stays on a
+                single network so the file does not stall mid-way.
+              </p>
+              <p>
+                <strong>Games note:</strong> Online games usually ignore this setting and keep using
+                your normal Wi-Fi connection directly. MultiNet does not speed up or lower game ping.
+              </p>
+            </div>
           )}
         </div>
+
+        {/* Never-Worse Guard & Phone Data Budget live safety strip */}
+        {boostTelemetry?.boostPaused && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            <span>
+              <strong>{boostTelemetry.boostPauseReason ?? "Boost paused: no gain right now"}</strong>
+              {boostTelemetry.boostPauseRetryInSecs
+                ? ` — Retrying automatically in ${boostTelemetry.boostPauseRetryInSecs}s`
+                : ""}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleClearPause()}
+              className="rounded-xl border border-amber-300 bg-white px-3 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+            >
+              Retry now
+            </button>
+          </div>
+        )}
+
+        {(boostTelemetry?.phoneBlocked100 ||
+          boostTelemetry?.phoneWarn80 ||
+          (reliability && (reliability.phoneDailyLimitMib > 0 || reliability.phoneMonthlyLimitMib > 0))) && (
+          <div
+            className={cn(
+              "rounded-2xl border px-4 py-3 text-sm",
+              boostTelemetry?.phoneBlocked100
+                ? "border-amber-200 bg-amber-50 text-amber-900"
+                : boostTelemetry?.phoneWarn80
+                  ? "border-amber-200 bg-amber-50/70 text-amber-900"
+                  : "border-slate-200 bg-slate-50 text-slate-700"
+            )}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">
+                {boostTelemetry?.phoneBlocked100
+                  ? "Phone data limit reached (100%) — phone link stopped automatically; using Wi-Fi only."
+                  : boostTelemetry?.phoneWarn80
+                    ? `Phone data warning (${Math.round(boostTelemetry.phoneUsagePct ?? 80)}% of limit reached).`
+                    : "Phone data protection active"}
+              </span>
+              <span className="text-xs font-medium text-slate-600">
+                Used today: {((boostTelemetry?.phoneDailyUsedBytes ?? 0) / 1_048_576).toFixed(1)} MB
+                {reliability?.phoneDailyLimitMib ? ` / ${reliability.phoneDailyLimitMib} MB` : ""}
+              </span>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Card 2: Test my speed + Card 3: Apply to my PC */}
@@ -274,13 +366,42 @@ export default function BoostPage() {
             </div>
           )}
 
+          {pendingLargePhoneConfirm && (
+            <div
+              role="alertdialog"
+              aria-label="Confirm phone data use"
+              className="rounded-2xl border border-amber-200 bg-amber-50 p-4 space-y-2.5 text-sm text-amber-900"
+            >
+              <p className="font-semibold">
+                Your phone connection is connected. Any download larger than 1 GB will use phone data
+                unless you set a daily limit in Settings.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleToggleApplyPc(true)}
+                  className="rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  Continue with phone link
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingLargePhoneConfirm(false)}
+                  className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel (keep Wi-Fi only)
+                </button>
+              </div>
+            </div>
+          )}
+
           <div>
             <button
               type="button"
               role="switch"
               aria-checked={appliedToPc}
               disabled={!nativeRuntime || pcBusy}
-              onClick={() => void handleToggleApplyPc()}
+              onClick={() => void handleToggleApplyPc(false)}
               className={cn(
                 "w-full rounded-2xl px-5 py-3.5 text-base font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55",
                 appliedToPc

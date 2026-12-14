@@ -357,4 +357,105 @@ describe("NM-08.UX1 Simple Mode UI", () => {
     await user.click(screen.getByRole("switch", { name: "Start with Windows" }));
     await waitFor(() => expect(autostart).toBe(true));
   });
+
+  it("renders NM-08.R1 reliability controls cleanly: paused boost, gaming note, >1GB phone confirmation, safe sites toggle, and phone data budget", async () => {
+    resetAllStores();
+    let relSettings = {
+      safeSitesWifiOnly: true,
+      customBypassDomains: [] as string[],
+      defaultBypassDomains: ["hdfcbank.com"],
+      affinityWindowSecs: 300,
+      phoneDailyLimitMib: 500,
+      phoneMonthlyLimitMib: 2000,
+    };
+    let sysProxyApplied = false;
+
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      switch (command) {
+        case "list_network_interfaces":
+          return [WIFI_CONNECTED, PHONE_USB_CONNECTED];
+        case "get_traffic_snapshot":
+          return { physicalRxBps: 20_000_000, physicalTxBps: 1_000_000 };
+        case "get_local_proxy_status":
+          return {
+            isRunning: true,
+            listenAddr: "127.0.0.1:10808",
+            activeFlowsCount: 1,
+            totalFlowsCount: 10,
+            socks5FlowsCount: 0,
+            httpConnectFlowsCount: 10,
+            totalTxBytes: 1024,
+            totalRxBytes: 5_000_000,
+            perPathActiveFlows: {},
+            perPathTotalFlows: {},
+            perPathTxBytes: {},
+            perPathRxBytes: {},
+            failoverEventsCount: 0,
+            lastFailoverEvent: null,
+            p50FailoverLatencyMs: 0,
+            p95FailoverLatencyMs: 0,
+            p99FailoverLatencyMs: 0,
+            usageProfile: "download",
+            boostPaused: true,
+            boostPauseReason: "Boost paused: no gain right now",
+            boostPauseRetryInSecs: 15,
+            phoneDailyUsedBytes: 420 * 1_048_576,
+            phoneMonthlyUsedBytes: 420 * 1_048_576,
+            phoneUsagePct: 84,
+            phoneWarn80: true,
+            phoneBlocked100: false,
+          };
+        case "get_system_proxy_status":
+          return { applied: sysProxyApplied, systemProxyEnabled: sysProxyApplied, hasPendingBackup: false };
+        case "set_system_proxy_enabled":
+          sysProxyApplied = Boolean((args as { enabled: boolean }).enabled);
+          return { applied: sysProxyApplied, systemProxyEnabled: sysProxyApplied, hasPendingBackup: sysProxyApplied };
+        case "get_reliability_settings":
+          return relSettings;
+        case "set_reliability_settings": {
+          const next = (args as { settings: typeof relSettings }).settings;
+          relSettings = { ...relSettings, ...next };
+          return relSettings;
+        }
+        case "get_windows_autostart":
+          return false;
+        default:
+          return null;
+      }
+    });
+
+    const user = userEvent.setup();
+
+    // Home shows paused notice & 80% warning without technical jargon
+    const homeView = render(<HomePage />);
+    await waitFor(() => {
+      expect(screen.getByText(/Boost paused: no gain right now/i)).toBeInTheDocument();
+      expect(screen.getByText(/Phone data usage is at 84%/i)).toBeInTheDocument();
+    });
+    assertNoJargon(homeView.container);
+    homeView.unmount();
+
+    // Boost shows Gaming note in Learn more and asks confirmation before >1 GB phone link use
+    const boostView = render(<BoostPage />);
+    await waitFor(() => expect(screen.getByText(/Phone data warning \(84% of limit reached\)/i)).toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "Learn more" }));
+    expect(screen.getByText(/MultiNet does not speed up or lower game ping/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("switch", { name: /Apply to my PC/i }));
+    await waitFor(() => expect(screen.getByRole("alertdialog", { name: "Confirm phone data use" })).toBeInTheDocument());
+    expect(sysProxyApplied).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Continue with phone link" }));
+    await waitFor(() => expect(sysProxyApplied).toBe(true));
+    assertNoJargon(boostView.container);
+    boostView.unmount();
+
+    // Settings renders Safe sites toggle and Phone data limit inputs
+    const settingsView = render(<SettingsPage />);
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Safe sites use Wi-Fi only" })).toBeInTheDocument());
+    await user.click(screen.getByRole("switch", { name: "Safe sites use Wi-Fi only" }));
+    await waitFor(() => expect(relSettings.safeSitesWifiOnly).toBe(false));
+    expect(screen.getByLabelText("Daily limit (MB)")).toHaveValue(500);
+    expect(screen.getByLabelText("Monthly limit (MB)")).toHaveValue(2000);
+    assertNoJargon(settingsView.container);
+  });
 });

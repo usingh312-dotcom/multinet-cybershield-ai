@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { getWindowsAutostart, setWindowsAutostart } from "../api";
+import {
+  getLocalProxyStatus,
+  getReliabilitySettings,
+  getWindowsAutostart,
+  resetPhoneDataUsage,
+  setReliabilitySettings,
+  setWindowsAutostart,
+  type LocalProxyTelemetry,
+  type ReliabilitySettings,
+} from "../api";
 import { cn } from "../lib/cn";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
 import { useNativeRuntime, useSystemStore } from "../store/systemStore";
@@ -16,14 +25,36 @@ export default function SettingsPage() {
   const [autostart, setAutostart] = useState(false);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [reliability, setReliability] = useState<ReliabilitySettings>({
+    safeSitesWifiOnly: true,
+    customBypassDomains: [],
+    defaultBypassDomains: [],
+    affinityWindowSecs: 300,
+    phoneDailyLimitMib: 0,
+    phoneMonthlyLimitMib: 0,
+  });
+  const [telemetry, setTelemetry] = useState<LocalProxyTelemetry | null>(null);
+  const [dailyLimitInput, setDailyLimitInput] = useState("0");
+  const [monthlyLimitInput, setMonthlyLimitInput] = useState("0");
+  const [reliabilityBusy, setReliabilityBusy] = useState(false);
 
   const loadAutostart = useCallback(async () => {
     if (!nativeRuntime) return;
-    try {
-      const enabled = await getWindowsAutostart();
-      setAutostart(enabled);
-    } catch {
-      // Leave default false when registry query is unavailable.
+    const [autoRes, relRes, proxyRes] = await Promise.allSettled([
+      getWindowsAutostart(),
+      getReliabilitySettings(),
+      getLocalProxyStatus(),
+    ]);
+    if (autoRes.status === "fulfilled") {
+      setAutostart(autoRes.value);
+    }
+    if (relRes.status === "fulfilled" && relRes.value) {
+      setReliability(relRes.value);
+      setDailyLimitInput(String(relRes.value.phoneDailyLimitMib ?? 0));
+      setMonthlyLimitInput(String(relRes.value.phoneMonthlyLimitMib ?? 0));
+    }
+    if (proxyRes.status === "fulfilled" && proxyRes.value) {
+      setTelemetry(proxyRes.value);
     }
   }, [nativeRuntime]);
 
@@ -60,6 +91,54 @@ export default function SettingsPage() {
     const saved = await updateUserPreferences({ language: nextLang });
     if (!saved) {
       setSettingsError("Could not save language preference.");
+    }
+  };
+
+  const saveReliability = async (next: ReliabilitySettings) => {
+    if (!nativeRuntime || reliabilityBusy) return;
+    setReliabilityBusy(true);
+    setSettingsError(null);
+    try {
+      const saved = await setReliabilitySettings({
+        safeSitesWifiOnly: next.safeSitesWifiOnly,
+        customBypassDomains: next.customBypassDomains,
+        affinityWindowSecs: next.affinityWindowSecs,
+        phoneDailyLimitMib: next.phoneDailyLimitMib,
+        phoneMonthlyLimitMib: next.phoneMonthlyLimitMib,
+      });
+      setReliability(saved);
+      setDailyLimitInput(String(saved.phoneDailyLimitMib));
+      setMonthlyLimitInput(String(saved.phoneMonthlyLimitMib));
+      const refreshed = await getLocalProxyStatus().catch(() => null);
+      if (refreshed) setTelemetry(refreshed);
+    } catch (err) {
+      setSettingsError(
+        err instanceof Error ? err.message : "Could not save safety setting."
+      );
+    } finally {
+      setReliabilityBusy(false);
+    }
+  };
+
+  const handleSavePhoneLimits = async () => {
+    const daily = Math.max(0, Math.floor(Number(dailyLimitInput) || 0));
+    const monthly = Math.max(0, Math.floor(Number(monthlyLimitInput) || 0));
+    await saveReliability({
+      ...reliability,
+      phoneDailyLimitMib: daily,
+      phoneMonthlyLimitMib: monthly,
+    });
+  };
+
+  const handleResetPhoneUsage = async () => {
+    if (!nativeRuntime || reliabilityBusy) return;
+    setReliabilityBusy(true);
+    try {
+      await resetPhoneDataUsage(true, true);
+      const refreshed = await getLocalProxyStatus().catch(() => null);
+      if (refreshed) setTelemetry(refreshed);
+    } finally {
+      setReliabilityBusy(false);
     }
   };
 
@@ -134,6 +213,115 @@ export default function SettingsPage() {
               )}
             />
           </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+          <div className="max-w-xl">
+            <h2 className="text-lg font-bold text-slate-900">Safe sites use Wi-Fi only</h2>
+            <p className="mt-1 text-base text-slate-600">
+              Banking, login/OTP pages, and game launchers stay on Wi-Fi and never use phone data.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={reliability.safeSitesWifiOnly}
+            aria-label="Safe sites use Wi-Fi only"
+            disabled={!nativeRuntime || reliabilityBusy}
+            onClick={() =>
+              void saveReliability({
+                ...reliability,
+                safeSitesWifiOnly: !reliability.safeSitesWifiOnly,
+              })
+            }
+            className={cn(
+              "relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55",
+              reliability.safeSitesWifiOnly
+                ? "border-blue-600 bg-blue-600"
+                : "border-slate-300 bg-slate-200"
+            )}
+          >
+            <span
+              className={cn(
+                "absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all",
+                reliability.safeSitesWifiOnly ? "left-6" : "left-0.5"
+              )}
+            />
+          </button>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">Phone data limit</h2>
+              <p className="mt-1 text-base text-slate-600">
+                Warns at 80% and stops using phone data automatically at 100% (0 = no limit).
+              </p>
+            </div>
+            {telemetry?.phoneBlocked100 ? (
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">
+                100% reached · Wi-Fi only
+              </span>
+            ) : telemetry?.phoneWarn80 ? (
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">
+                {Math.round(telemetry.phoneUsagePct ?? 80)}% used
+              </span>
+            ) : null}
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label htmlFor="phone-daily-limit" className="block text-sm font-semibold text-slate-700">
+                Daily limit (MB)
+              </label>
+              <input
+                id="phone-daily-limit"
+                type="number"
+                min={0}
+                value={dailyLimitInput}
+                onChange={(e) => setDailyLimitInput(e.target.value)}
+                className="mt-1.5 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-base text-slate-900 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+            <div>
+              <label htmlFor="phone-monthly-limit" className="block text-sm font-semibold text-slate-700">
+                Monthly limit (MB)
+              </label>
+              <input
+                id="phone-monthly-limit"
+                type="number"
+                min={0}
+                value={monthlyLimitInput}
+                onChange={(e) => setMonthlyLimitInput(e.target.value)}
+                className="mt-1.5 h-10 w-full rounded-xl border border-slate-300 bg-white px-3 text-base text-slate-900 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-sm text-slate-600">
+            <span>
+              Used today: {((telemetry?.phoneDailyUsedBytes ?? 0) / 1_048_576).toFixed(1)} MB · This month:{" "}
+              {((telemetry?.phoneMonthlyUsedBytes ?? 0) / 1_048_576).toFixed(1)} MB
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={!nativeRuntime || reliabilityBusy}
+                onClick={() => void handleResetPhoneUsage()}
+                className="rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-55"
+              >
+                Reset usage
+              </button>
+              <button
+                type="button"
+                disabled={!nativeRuntime || reliabilityBusy}
+                onClick={() => void handleSavePhoneLimits()}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-55"
+              >
+                Save limits
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-5 md:grid-cols-2">

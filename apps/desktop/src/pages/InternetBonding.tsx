@@ -1774,6 +1774,28 @@ export default function InternetBondingPage() {
               <p className="mt-2 text-[11px] text-ink-muted">
                 Single-file downloads use one connection and run at the speed of one link; speed gain applies to multiple connections.
               </p>
+              <p className="mt-1 text-[11px] text-ink-muted">
+                Games usually ignore local proxy settings and keep using your normal OS route directly (no gaming boost claim).
+              </p>
+              {proxyTelemetry && (proxyTelemetry.boostPaused || proxyTelemetry.phoneBlocked100 || proxyTelemetry.phoneWarn80 || (proxyTelemetry.bypassRoutedFlows ?? 0) > 0 || (proxyTelemetry.activeAffinityDomains ?? 0) > 0) && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-charcoal-600/60 pt-2 text-[11px] text-ink-secondary">
+                  {proxyTelemetry.boostPaused && (
+                    <Badge tone="warn">
+                      {proxyTelemetry.boostPauseReason ?? "Boost paused: no gain right now"}
+                    </Badge>
+                  )}
+                  {proxyTelemetry.phoneBlocked100 ? (
+                    <Badge tone="warn">Phone data 100% cap reached (Wi-Fi only)</Badge>
+                  ) : proxyTelemetry.phoneWarn80 ? (
+                    <Badge tone="warn">
+                      Phone data {Math.round(proxyTelemetry.phoneUsagePct ?? 80)}% of limit
+                    </Badge>
+                  ) : null}
+                  <span>Affinity domains: {proxyTelemetry.activeAffinityDomains ?? 0}</span>
+                  <span>· Safe-site Wi-Fi flows: {proxyTelemetry.bypassRoutedFlows ?? 0}</span>
+                  <span>· Recent error rate: {(proxyTelemetry.recentErrorRatePct ?? 0).toFixed(1)}%</span>
+                </div>
+              )}
             </div>
 
             {/* Live Throughput, Download/Upload, and Chart ONLY when session traffic has been observed */}

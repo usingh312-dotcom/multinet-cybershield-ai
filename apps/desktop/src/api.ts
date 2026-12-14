@@ -534,6 +534,17 @@ export type LocalProxyTelemetry = {
   floorGuardExploreTotal?: number;
   usageProfile?: UsageProfile;
   usageProfileHistory?: UsageProfileChangeRecord[];
+  boostPaused?: boolean;
+  boostPauseReason?: string | null;
+  boostPauseRetryInSecs?: number | null;
+  recentErrorRatePct?: number;
+  phoneDailyUsedBytes?: number;
+  phoneMonthlyUsedBytes?: number;
+  phoneUsagePct?: number;
+  phoneWarn80?: boolean;
+  phoneBlocked100?: boolean;
+  bypassRoutedFlows?: number;
+  activeAffinityDomains?: number;
 };
 
 export type UsageProfile = "download" | "streaming";
@@ -869,5 +880,53 @@ export async function getUserPreferences(): Promise<UserPreferences> {
 
 export async function setUserPreferences(preferences: UserPreferences): Promise<UserPreferences> {
   return invokeNative<UserPreferences>("set_user_preferences", { preferences });
+}
+
+export type ReliabilitySettings = {
+  safeSitesWifiOnly: boolean;
+  customBypassDomains: string[];
+  defaultBypassDomains: string[];
+  affinityWindowSecs: number;
+  phoneDailyLimitMib: number;
+  phoneMonthlyLimitMib: number;
+};
+
+export type UpdateReliabilitySettingsRequest = {
+  safeSitesWifiOnly: boolean;
+  customBypassDomains: string[];
+  affinityWindowSecs: number;
+  phoneDailyLimitMib: number;
+  phoneMonthlyLimitMib: number;
+};
+
+export type PersistedPhoneUsage = {
+  dayKey: string;
+  dailyBytes: number;
+  monthKey: string;
+  monthlyBytes: number;
+};
+
+export async function getReliabilitySettings(): Promise<ReliabilitySettings> {
+  return invokeNative<ReliabilitySettings>("get_reliability_settings");
+}
+
+export async function setReliabilitySettings(
+  settings: UpdateReliabilitySettingsRequest,
+): Promise<ReliabilitySettings> {
+  return invokeNative<ReliabilitySettings>("set_reliability_settings", { settings });
+}
+
+export async function resetPhoneDataUsage(
+  resetDaily: boolean,
+  resetMonthly: boolean,
+): Promise<PersistedPhoneUsage> {
+  return invokeNative<PersistedPhoneUsage>("reset_phone_data_usage", {
+    resetDaily,
+    resetMonthly,
+  });
+}
+
+export async function clearBoostPause(): Promise<void> {
+  return invokeNative<void>("clear_boost_pause");
 }
 

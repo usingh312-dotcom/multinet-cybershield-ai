@@ -63,10 +63,24 @@ const STREAMING_HOST_STICKY_MAX_LOAD: usize = 4;
 
 /// Default Mode A session affinity window per registrable domain (5 minutes).
 pub const DEFAULT_AFFINITY_WINDOW_SECS: u64 = 300;
+/// Maximum concurrent flows per domain pinned in `AffinityMode::Smart` before spilling to Adaptive.
+pub const DEFAULT_AFFINITY_SMART_MAX_FLOWS: usize = 2;
 /// Sliding evaluation window (seconds) for the Never-Worse Guard.
 pub const DEFAULT_NEVER_WORSE_WINDOW_SECS: u64 = 10;
 /// Cooldown (seconds) before Never-Worse Guard automatically retries dual-path Boost.
 pub const NEVER_WORSE_RETRY_COOLDOWN_SECS: u64 = 20;
+/// Maximum frequency for automatic Boost pauses (minimum 120 s = 2 min between pauses).
+pub const NEVER_WORSE_MIN_PAUSE_INTERVAL_SECS: u64 = 120;
+/// Minimum concurrent active flows in the window before Never-Worse checks for aggregate slowdown.
+pub const NEVER_WORSE_MIN_SATURATING_FLOWS: usize = 3;
+/// Minimum distinct 1-second active buckets in the 10s window (prevents bursty idle false trips).
+pub const NEVER_WORSE_MIN_ACTIVE_SECS: usize = 6;
+/// Minimum bytes in the 10s window (1 MiB) before Never-Worse evaluates throughput regression.
+pub const NEVER_WORSE_MIN_WINDOW_BYTES: u64 = 1_048_576;
+/// Required consecutive spaced below-floor evaluations before pausing Boost (hysteresis).
+pub const NEVER_WORSE_HYSTERESIS_STREAK: u32 = 3;
+/// Minimum spacing (seconds) between consecutive Never-Worse hysteresis evaluations.
+pub const NEVER_WORSE_HYSTERESIS_STEP_SECS: u64 = 2;
 /// Maximum allowed recent flow error rate (%) before Never-Worse Guard pauses Boost.
 pub const NEVER_WORSE_ERROR_RATE_PCT: f64 = 2.0;
 /// Transfer size threshold (1 GiB) requiring explicit confirmation before using the phone link.
@@ -127,6 +141,27 @@ fn default_affinity_window_secs() -> u64 {
     DEFAULT_AFFINITY_WINDOW_SECS
 }
 
+fn default_affinity_smart_max_flows() -> usize {
+    DEFAULT_AFFINITY_SMART_MAX_FLOWS
+}
+
+/// Controls how registrable-domain session affinity balances stability against parallel downloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AffinityMode {
+    /// Do not pin domains; every connection schedules dynamically.
+    #[serde(alias = "Off")]
+    Off,
+    /// Pin only the first `N` (default 2) concurrent flows per domain; overflow and bulk-flagged
+    /// flows spread across all healthy links via Adaptive scheduling.
+    #[default]
+    #[serde(alias = "Smart")]
+    Smart,
+    /// Pin all non-bulk flows to a domain for the configured affinity window unless the path fails.
+    #[serde(alias = "Strict")]
+    Strict,
+}
+
 /// User-configurable Mode A reliability and data-safety guardrails around the Adaptive scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +172,12 @@ pub struct ReliabilitySettings {
     /// Additional user-configured domain names/suffixes excluded from the phone/tethered link.
     #[serde(default)]
     pub custom_bypass_domains: Vec<String>,
+    /// Domain affinity policy (`off`, `smart`, or `strict`). Default: `smart`.
+    #[serde(default)]
+    pub affinity_mode: AffinityMode,
+    /// Maximum concurrent flows per domain pinned under `AffinityMode::Smart` (default `2`).
+    #[serde(default = "default_affinity_smart_max_flows")]
+    pub affinity_smart_max_flows: usize,
     /// Session affinity window in seconds for sticking connections to a registrable domain (`0` disables).
     #[serde(default = "default_affinity_window_secs")]
     pub affinity_window_secs: u64,
@@ -153,6 +194,8 @@ impl Default for ReliabilitySettings {
         Self {
             safe_sites_wifi_only: true,
             custom_bypass_domains: Vec::new(),
+            affinity_mode: AffinityMode::Smart,
+            affinity_smart_max_flows: DEFAULT_AFFINITY_SMART_MAX_FLOWS,
             affinity_window_secs: DEFAULT_AFFINITY_WINDOW_SECS,
             phone_daily_limit_mib: 0,
             phone_monthly_limit_mib: 0,
@@ -561,10 +604,19 @@ impl PathThroughputState {
     /// Computes `peak_single_bps` exponentially decayed toward `target_bps` using `half_life_secs`,
     /// returning `decayed.max(target_bps)`.
     fn decayed_peak_toward_with_half_life(&self, target_bps: f64, half_life_secs: f64) -> f64 {
+        self.decayed_peak_toward_with_half_life_at(target_bps, half_life_secs, Instant::now())
+    }
+
+    fn decayed_peak_toward_with_half_life_at(
+        &self,
+        target_bps: f64,
+        half_life_secs: f64,
+        now: Instant,
+    ) -> f64 {
         let decayed = match self.peak_updated_at {
             Some(prev_ts) => {
-                let decay =
-                    0.5_f64.powf(prev_ts.elapsed().as_secs_f64() / half_life_secs.max(1.0));
+                let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
+                let decay = 0.5_f64.powf(dt / half_life_secs.max(1.0));
                 self.peak_single_bps * decay + target_bps * (1.0 - decay)
             }
             None => target_bps,
@@ -579,7 +631,7 @@ impl PathThroughputState {
         now: Instant,
         half_life_secs: f64,
     ) {
-        self.peak_single_bps = self.decayed_peak_toward_with_half_life(new_ewma, half_life_secs);
+        self.peak_single_bps = self.decayed_peak_toward_with_half_life_at(new_ewma, half_life_secs, now);
         self.peak_updated_at = Some(now);
     }
 }
@@ -657,14 +709,25 @@ struct ProxyState {
     reliability: ReliabilitySettings,
     /// Registrable-domain session affinity: `domain -> (path_id, pinned_at)`.
     domain_affinity: HashMap<String, (String, Instant)>,
+    /// Active + connecting flow counts per registrable domain for `AffinityMode::Smart` spill.
+    active_domain_flows: HashMap<String, usize>,
+    /// Maps `flow_id -> registrable_domain` so `active_domain_flows` decrements reliably on completion/error.
+    flow_registrable_domains: HashMap<u64, String>,
     /// Sliding outcome log (`true` = healthy completion, `false` = connect/relay error).
     recent_flow_outcomes: VecDeque<(Instant, bool)>,
-    /// Recent throughput samples across all paths `(recorded_at, path_id, bytes, duration)`.
-    recent_combined_samples: VecDeque<(Instant, String, u64, Duration)>,
+    /// Monotonic epoch used to bucket samples into 1-second active intervals.
+    process_epoch: Instant,
+    /// Recent throughput samples across all paths `(recorded_at, path_id, bytes, duration, concurrent_flows)`.
+    recent_combined_samples: VecDeque<(Instant, String, u64, Duration, usize)>,
+    /// Consecutive spaced saturated below-floor evaluations (hysteresis).
+    never_worse_breach_streak: u32,
+    never_worse_last_step_at: Option<Instant>,
     /// Never-Worse Guard pause state: when set and in the future, dual-path Boost falls back to best single link.
     boost_paused_until: Option<Instant>,
+    last_boost_pause_at: Option<Instant>,
     boost_pause_reason: Option<String>,
     boost_pause_events_total: u64,
+    boost_pause_log: VecDeque<String>,
     phone_daily_used_bytes: u64,
     phone_monthly_used_bytes: u64,
     bypass_routed_flows: u64,
@@ -707,11 +770,18 @@ impl ProxyState {
             flow_dispatch_snapshots: HashMap::new(),
             reliability: ReliabilitySettings::default(),
             domain_affinity: HashMap::new(),
+            active_domain_flows: HashMap::new(),
+            flow_registrable_domains: HashMap::new(),
             recent_flow_outcomes: VecDeque::new(),
+            process_epoch: Instant::now(),
             recent_combined_samples: VecDeque::new(),
+            never_worse_breach_streak: 0,
+            never_worse_last_step_at: None,
             boost_paused_until: None,
+            last_boost_pause_at: None,
             boost_pause_reason: None,
             boost_pause_events_total: 0,
+            boost_pause_log: VecDeque::new(),
             phone_daily_used_bytes: 0,
             phone_monthly_used_bytes: 0,
             bypass_routed_flows: 0,
@@ -758,6 +828,30 @@ impl ProxyState {
         }
     }
 
+    fn can_pause_boost_at(&self, now: Instant) -> bool {
+        match self.last_boost_pause_at {
+            Some(prev) => {
+                now.saturating_duration_since(prev)
+                    >= Duration::from_secs(NEVER_WORSE_MIN_PAUSE_INTERVAL_SECS)
+            }
+            None => true,
+        }
+    }
+
+    fn trigger_boost_pause(&mut self, now: Instant, reason: String, detail: String) {
+        self.boost_paused_until = Some(now + Duration::from_secs(NEVER_WORSE_RETRY_COOLDOWN_SECS));
+        self.last_boost_pause_at = Some(now);
+        self.boost_pause_reason = Some(reason.clone());
+        self.never_worse_breach_streak = 0;
+        self.boost_pause_events_total = self.boost_pause_events_total.saturating_add(1);
+        let entry = format!("{reason}: {detail}");
+        warn!("Never-Worse Guard pausing Boost — {entry}");
+        while self.boost_pause_log.len() >= 32 {
+            self.boost_pause_log.pop_front();
+        }
+        self.boost_pause_log.push_back(entry);
+    }
+
     fn record_flow_outcome(&mut self, ok: bool) {
         let now = Instant::now();
         while self.recent_flow_outcomes.len() >= 100 {
@@ -776,41 +870,66 @@ impl ProxyState {
                 }
             }
         }
-        if total >= 10 && (failed as f64 / total as f64) * 100.0 > NEVER_WORSE_ERROR_RATE_PCT {
-            self.boost_paused_until =
-                Some(now + Duration::from_secs(NEVER_WORSE_RETRY_COOLDOWN_SECS));
-            self.boost_pause_reason = Some("Boost paused: high link error rate".to_string());
-            self.boost_pause_events_total = self.boost_pause_events_total.saturating_add(1);
+        if total >= 10 {
+            let err_pct = (failed as f64 / total as f64) * 100.0;
+            if err_pct > NEVER_WORSE_ERROR_RATE_PCT
+                && !self.is_boost_paused_now()
+                && self.can_pause_boost_at(now)
+            {
+                self.trigger_boost_pause(
+                    now,
+                    "Boost paused: high link error rate".to_string(),
+                    format!("{failed}/{total} failed ({err_pct:.1}% > {NEVER_WORSE_ERROR_RATE_PCT:.1}%)"),
+                );
+            }
         }
     }
 
-    fn evaluate_never_worse_throughput(&mut self) {
-        let now = Instant::now();
+    fn evaluate_never_worse_at(&mut self, now: Instant) {
         let window = Duration::from_secs(DEFAULT_NEVER_WORSE_WINDOW_SECS);
-        while let Some((ts, _, _, _)) = self.recent_combined_samples.front() {
-            if now.duration_since(*ts) > window {
+        while let Some((ts, _, _, _, _)) = self.recent_combined_samples.front() {
+            if now.saturating_duration_since(*ts) > window {
                 self.recent_combined_samples.pop_front();
             } else {
                 break;
             }
         }
-        if self.is_boost_paused_now() {
+        if self.is_boost_paused_now() || !self.can_pause_boost_at(now) {
             return;
         }
-        if self.recent_combined_samples.len() < 4 {
-            return;
+        if let Some(last_step) = self.never_worse_last_step_at {
+            if now.saturating_duration_since(last_step)
+                < Duration::from_secs(NEVER_WORSE_HYSTERESIS_STEP_SECS)
+            {
+                return;
+            }
         }
+
         let mut distinct_paths: HashMap<&str, (u64, f64)> = HashMap::new();
+        let mut distinct_secs: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut total_bytes = 0u64;
-        for (_, pid, b, dur) in &self.recent_combined_samples {
+        let mut peak_concurrency = self.active_flows
+            + self.per_path_inflight_connects.values().sum::<usize>();
+        for (ts, pid, b, dur, conc) in &self.recent_combined_samples {
             total_bytes = total_bytes.saturating_add(*b);
+            peak_concurrency = peak_concurrency.max(*conc);
+            distinct_secs.insert(ts.saturating_duration_since(self.process_epoch).as_secs());
             let entry = distinct_paths.entry(pid.as_str()).or_insert((0, 0.0));
             entry.0 = entry.0.saturating_add(*b);
             entry.1 += dur.as_secs_f64().max(0.005);
         }
-        if distinct_paths.len() < 2 || total_bytes < 262_144 {
+
+        // Demand-awareness gate: ignore idle, bursty, or low-bitrate traffic.
+        // Only evaluate "no gain" when app saturates >= 2 paths with high concurrency & sustained active seconds.
+        if distinct_paths.len() < 2
+            || total_bytes < NEVER_WORSE_MIN_WINDOW_BYTES
+            || peak_concurrency < NEVER_WORSE_MIN_SATURATING_FLOWS
+            || distinct_secs.len() < NEVER_WORSE_MIN_ACTIVE_SECS
+        {
             return;
         }
+        self.never_worse_last_step_at = Some(now);
+
         let mut combined_window_bps = 0.0_f64;
         for (b, secs) in distinct_paths.values() {
             combined_window_bps += (*b as f64 * 8.0) / (*secs).max(0.05);
@@ -824,7 +943,8 @@ impl ProxyState {
                 if tp.sample_count >= min_samples {
                     if let Some(ewma) = tp.ewma_bps {
                         any_qualified_peak = true;
-                        let peak = tp.decayed_peak_toward_with_half_life(ewma, peak_half_life);
+                        let peak =
+                            tp.decayed_peak_toward_with_half_life_at(ewma, peak_half_life, now);
                         if peak > best_single_bps {
                             best_single_bps = peak;
                         }
@@ -832,14 +952,30 @@ impl ProxyState {
                 }
             }
         }
-        if any_qualified_peak
-            && best_single_bps > 0.0
-            && combined_window_bps < best_single_bps * DOWNLOAD_FLOOR_RATIO
-        {
-            self.boost_paused_until =
-                Some(now + Duration::from_secs(NEVER_WORSE_RETRY_COOLDOWN_SECS));
-            self.boost_pause_reason = Some("Boost paused: no gain right now".to_string());
-            self.boost_pause_events_total = self.boost_pause_events_total.saturating_add(1);
+        if !any_qualified_peak || best_single_bps <= 0.0 {
+            return;
+        }
+        let threshold_bps = best_single_bps * DOWNLOAD_FLOOR_RATIO;
+        if combined_window_bps < threshold_bps {
+            self.never_worse_breach_streak = self.never_worse_breach_streak.saturating_add(1);
+            if self.never_worse_breach_streak >= NEVER_WORSE_HYSTERESIS_STREAK {
+                self.trigger_boost_pause(
+                    now,
+                    "Boost paused: no gain right now".to_string(),
+                    format!(
+                        "combined={:.2} Mbps < threshold={:.2} Mbps (best_single_peak={:.2} Mbps, max_flows={}, active_secs={}, streak={})",
+                        combined_window_bps / 1_000_000.0,
+                        threshold_bps / 1_000_000.0,
+                        best_single_bps / 1_000_000.0,
+                        peak_concurrency,
+                        distinct_secs.len(),
+                        self.never_worse_breach_streak
+                    ),
+                );
+            }
+        } else {
+            // Transient dip recovered (e.g. normal Wi-Fi +-30% oscillation) -> reset hysteresis streak.
+            self.never_worse_breach_streak = 0;
         }
     }
 
@@ -917,6 +1053,27 @@ impl ProxyState {
         path: &WanPathRecord,
         workload_hint_bytes: Option<u64>,
     ) {
+        self.note_dispatch_for_target(flow_id, path, workload_hint_bytes, None);
+    }
+
+    fn note_dispatch_for_target(
+        &mut self,
+        flow_id: u64,
+        path: &WanPathRecord,
+        workload_hint_bytes: Option<u64>,
+        target_host: Option<&str>,
+    ) {
+        if let Some(host) = target_host.filter(|h| !h.is_empty()) {
+            let reg = extract_registrable_domain(host);
+            if !reg.is_empty() {
+                if self.flow_registrable_domains.len() >= 2048 {
+                    self.flow_registrable_domains.clear();
+                    self.active_domain_flows.clear();
+                }
+                *self.active_domain_flows.entry(reg.clone()).or_insert(0) += 1;
+                self.flow_registrable_domains.insert(flow_id, reg);
+            }
+        }
         let est_bps = self.effective_path_bps(path);
         let load_before = self.effective_load(&path.path_id);
         let cold_start = self
@@ -1030,7 +1187,19 @@ impl ProxyState {
         self.recent_flow_diagnostics.push(record);
     }
 
+    fn release_domain_flow(&mut self, flow_id: u64) {
+        if let Some(reg) = self.flow_registrable_domains.remove(&flow_id) {
+            if let Some(cnt) = self.active_domain_flows.get_mut(&reg) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.active_domain_flows.remove(&reg);
+                }
+            }
+        }
+    }
+
     fn record_flow_span(&mut self, mut span: FlowExecutionSpan) {
+        self.release_domain_flow(span.flow_id);
         if let Some(snap) = self.flow_dispatch_snapshots.remove(&span.flow_id) {
             span.estimated_path_bps_at_dispatch = snap.estimated_path_bps;
             span.path_load_at_dispatch = snap.path_load;
@@ -1044,6 +1213,19 @@ impl ProxyState {
     }
 
     fn record_throughput_sample(&mut self, path_id: &str, bytes: u64, elapsed: Duration) {
+        let now = Instant::now();
+        let conc = self.active_flows + self.per_path_inflight_connects.values().sum::<usize>();
+        self.record_throughput_sample_at(path_id, bytes, elapsed, now, conc);
+    }
+
+    fn record_throughput_sample_at(
+        &mut self,
+        path_id: &str,
+        bytes: u64,
+        elapsed: Duration,
+        now: Instant,
+        concurrent_flows: usize,
+    ) {
         if bytes < MIN_THROUGHPUT_SAMPLE_BYTES {
             return;
         }
@@ -1059,7 +1241,6 @@ impl ProxyState {
             None => inst_bps,
         };
         entry.ewma_bps = Some(new_ewma);
-        let now = Instant::now();
         entry.sample_count = entry.sample_count.saturating_add(1);
         if entry.sample_count >= min_samples {
             entry.update_decayed_peak_with_half_life(new_ewma, now, peak_half_life);
@@ -1073,8 +1254,8 @@ impl ProxyState {
             self.recent_combined_samples.pop_front();
         }
         self.recent_combined_samples
-            .push_back((now, path_id.to_string(), bytes, elapsed));
-        self.evaluate_never_worse_throughput();
+            .push_back((now, path_id.to_string(), bytes, elapsed, concurrent_flows));
+        self.evaluate_never_worse_at(now);
     }
 
     fn effective_load(&self, path_id: &str) -> usize {
@@ -1302,12 +1483,29 @@ impl ProxyState {
         workload_hint_bytes: Option<u64>,
         target_host: Option<&str>,
     ) -> (WanPathRecord, Option<WanPathRecord>) {
+        self.select_path_for_target_with_bulk(healthy_paths, workload_hint_bytes, target_host, false)
+    }
+
+    fn effective_affinity_mode(&self) -> AffinityMode {
+        if self.reliability.affinity_window_secs == 0 {
+            return AffinityMode::Off;
+        }
+        self.reliability.affinity_mode
+    }
+
+    fn select_path_for_target_with_bulk(
+        &mut self,
+        healthy_paths: &[WanPathRecord],
+        workload_hint_bytes: Option<u64>,
+        target_host: Option<&str>,
+        bulk_exempt: bool,
+    ) -> (WanPathRecord, Option<WanPathRecord>) {
         if healthy_paths.len() <= 1 || self.scheduling_policy == ProxySchedulingPolicy::RoundRobin {
             let idx = self.scheduler_round_robin_index % healthy_paths.len();
             self.scheduler_round_robin_index = self.scheduler_round_robin_index.wrapping_add(1);
             let sel = healthy_paths[idx].clone();
             let fb = healthy_paths.iter().find(|p| p.path_id != sel.path_id).cloned();
-            if healthy_paths.len() == 1 {
+            if healthy_paths.len() == 1 && !bulk_exempt && self.effective_affinity_mode() != AffinityMode::Off {
                 self.record_domain_affinity(target_host, &sel.path_id);
             }
             return (sel, fb);
@@ -1451,11 +1649,28 @@ impl ProxyState {
             }
         }
 
-        // Registrable-domain Session Affinity (default 5 min in Download profile):
-        // Keeps connections to the same registrable domain on one path until window expiry,
-        // path death/failures, or Floor Guard / Never-Worse fallback, while letting different
-        // domains spread across all healthy links.
-        if self.usage_profile == UsageProfile::Download && self.reliability.affinity_window_secs > 0 {
+        // Registrable-domain Session Affinity (`Off | Smart | Strict`):
+        // - `Off`: skip domain pinning.
+        // - `Smart` (default): pin only the first N concurrent flows per domain (default 2);
+        //   overflow concurrent flows and `bulk_exempt` flows use normal Adaptive multi-path balance.
+        // - `Strict`: pin all non-bulk flows to that domain within `affinity_window_secs` unless dead/degraded.
+        let eff_affinity = self.effective_affinity_mode();
+        let domain_concurrent = target_host
+            .filter(|h| !h.is_empty())
+            .map(|h| {
+                let reg = extract_registrable_domain(h);
+                self.active_domain_flows.get(&reg).copied().unwrap_or(0)
+            })
+            .unwrap_or(0);
+        let smart_cap = self.reliability.affinity_smart_max_flows.max(1);
+        let affinity_applies_to_flow = !bulk_exempt
+            && match eff_affinity {
+                AffinityMode::Off => false,
+                AffinityMode::Smart => domain_concurrent < smart_cap,
+                AffinityMode::Strict => true,
+            };
+
+        if affinity_applies_to_flow && self.usage_profile == UsageProfile::Download {
             if let Some(host) = target_host.filter(|h| !h.is_empty()) {
                 let reg = extract_registrable_domain(host);
                 let max_age = Duration::from_secs(self.reliability.affinity_window_secs);
@@ -1540,7 +1755,9 @@ impl ProxyState {
             let sel = scored[0].1.clone();
             let fb = scored.get(1).map(|(_, p)| (*p).clone());
             self.record_host_sticky_target(target_host, &sel.path_id);
-            self.record_domain_affinity(target_host, &sel.path_id);
+            if affinity_applies_to_flow {
+                self.record_domain_affinity(target_host, &sel.path_id);
+            }
             return (sel, fb);
         }
 
@@ -1568,7 +1785,9 @@ impl ProxyState {
         let sel = scored[0].1.clone();
         let fb = scored.get(1).map(|(_, p)| (*p).clone());
         self.record_host_sticky_target(target_host, &sel.path_id);
-        self.record_domain_affinity(target_host, &sel.path_id);
+        if affinity_applies_to_flow {
+            self.record_domain_affinity(target_host, &sel.path_id);
+        }
         (sel, fb)
     }
 }
@@ -1830,11 +2049,13 @@ impl LocalProxyServer {
                 .map(|d| d.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase())
                 .filter(|d| !d.is_empty())
                 .collect(),
+            affinity_mode: settings.affinity_mode,
+            affinity_smart_max_flows: settings.affinity_smart_max_flows.max(1),
             affinity_window_secs: settings.affinity_window_secs,
             phone_daily_limit_mib: settings.phone_daily_limit_mib,
             phone_monthly_limit_mib: settings.phone_monthly_limit_mib,
         };
-        if sanitized.affinity_window_secs == 0 {
+        if sanitized.affinity_window_secs == 0 || sanitized.affinity_mode == AffinityMode::Off {
             s.domain_affinity.clear();
         }
         s.reliability = sanitized.clone();
@@ -1868,7 +2089,10 @@ impl LocalProxyServer {
     pub async fn clear_boost_pause(&self) {
         let mut s = self.state.lock().await;
         s.boost_paused_until = None;
+        s.last_boost_pause_at = None;
         s.boost_pause_reason = None;
+        s.never_worse_breach_streak = 0;
+        s.never_worse_last_step_at = None;
         s.recent_combined_samples.clear();
         s.recent_flow_outcomes.clear();
     }
@@ -1883,9 +2107,14 @@ impl LocalProxyServer {
         s.path_rtt_jitter_ms.clear();
         s.host_sticky_path.clear();
         s.domain_affinity.clear();
+        s.active_domain_flows.clear();
+        s.flow_registrable_domains.clear();
         s.recent_combined_samples.clear();
         s.recent_flow_outcomes.clear();
+        s.never_worse_breach_streak = 0;
+        s.never_worse_last_step_at = None;
         s.boost_paused_until = None;
+        s.last_boost_pause_at = None;
         s.boost_pause_reason = None;
         s.floor_guard_forced_count = 0;
         s.floor_guard_forced_total = 0;
@@ -2126,6 +2355,7 @@ async fn handle_socks5(
         config.connect_timeout,
         None,
         None,
+        false,
     )
     .await
     {
@@ -2352,9 +2582,10 @@ async fn handle_http_connect(
 
     let target_dest = parts[1].to_string();
 
-    // Inspect headers for explicit interface-pinning directive or optional workload hint
+    // Inspect headers for explicit interface-pinning directive, bulk exemption, or optional workload hint
     let mut pinned_if_index = None;
     let mut workload_hint_bytes: Option<u64> = None;
+    let mut bulk_exempt = false;
     for line in request_str.lines() {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("proxy-authorization:") {
@@ -2385,6 +2616,11 @@ async fn handle_http_connect(
                     }
                 }
             }
+        } else if lower.starts_with("x-multinet-bulk:") {
+            if let Some(val) = line.split(':').nth(1) {
+                let v = val.trim();
+                bulk_exempt = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+            }
         }
     }
 
@@ -2400,6 +2636,7 @@ async fn handle_http_connect(
         config.connect_timeout,
         pinned_if_index,
         workload_hint_bytes,
+        bulk_exempt,
     ).await {
         Ok(res) => res,
         Err(e) => {
@@ -2518,6 +2755,7 @@ struct SocketConnectDetails {
     connect_latency_ms: f64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_outbound_connection(
     flow_id: u64,
     protocol: &str,
@@ -2527,6 +2765,7 @@ async fn dispatch_outbound_connection(
     timeout: Duration,
     pinned_if_index: Option<u32>,
     workload_hint_bytes: Option<u64>,
+    bulk_exempt: bool,
 ) -> Result<(WanPathRecord, TcpStream, bool), String> {
     let total_start = Instant::now();
 
@@ -2662,8 +2901,13 @@ async fn dispatch_outbound_connection(
             s.bypass_routed_flows = s.bypass_routed_flows.saturating_add(1);
         }
 
-        let (sel, fb) = s.select_path_for_target(&filtered_paths, workload_hint_bytes, target_host);
-        s.note_dispatch(flow_id, &sel, workload_hint_bytes);
+        let (sel, fb) = s.select_path_for_target_with_bulk(
+            &filtered_paths,
+            workload_hint_bytes,
+            target_host,
+            bulk_exempt,
+        );
+        s.note_dispatch_for_target(flow_id, &sel, workload_hint_bytes, target_host);
         (sel, fb)
     };
 
@@ -2671,6 +2915,7 @@ async fn dispatch_outbound_connection(
         Ok(addr) => addr,
         Err(e) => {
             let mut s = state.lock().await;
+            s.release_domain_flow(flow_id);
             if let Some(inflight) = s.per_path_inflight_connects.get_mut(&selected_path.path_id) {
                 *inflight = inflight.saturating_sub(1);
             }
@@ -2854,6 +3099,7 @@ async fn dispatch_outbound_connection(
                             success: false,
                         };
                         s.record_flow_diagnostic(diag);
+                        s.release_domain_flow(flow_id);
                         s.record_flow_outcome(false);
                         Err(format!("Both primary ({primary_err}) and fallback ({fb_err}) failed"))
                     }
@@ -2882,6 +3128,7 @@ async fn dispatch_outbound_connection(
                     success: false,
                 };
                 s.record_flow_diagnostic(diag);
+                s.release_domain_flow(flow_id);
                 s.record_flow_outcome(false);
                 Err(format!("Primary path {} failed and no healthy fallback WAN available: {primary_err}", selected_path.interface_name))
             }
@@ -4175,22 +4422,181 @@ mod tests {
         s.boost_paused_until = Some(Instant::now() - Duration::from_secs(1));
         assert!(!s.is_boost_paused_now(), "expired cooldown must re-enable Boost automatically");
 
-        // 2. Aggregate throughput worse than 95% of decayed best single peak trips "Boost paused: no gain right now".
+        // 2. Saturated dual-path throughput genuinely worse than 95% of best single peak across 3 hysteresis steps.
         let mut s2 = ProxyState::new();
-        for _ in 0..3 {
-            s2.record_throughput_sample("wan-wifi", 5_000_000, Duration::from_secs(1)); // 40 Mbps peak
+        let now = Instant::now();
+        s2.process_epoch = now - Duration::from_secs(300);
+        // Seed healthy 40 Mbps baseline peak on Wi-Fi (>= 3 samples).
+        for i in 0..3 {
+            s2.record_throughput_sample_at(
+                "wan-wifi",
+                5_000_000,
+                Duration::from_secs(1),
+                now - Duration::from_secs(20 + i),
+                4,
+            );
         }
         s2.recent_combined_samples.clear();
-        // Combined window across both paths delivers only 24 + 8 = 32 Mbps (< 40 * 0.95 = 38 Mbps).
-        for _ in 0..3 {
-            s2.record_throughput_sample("wan-wifi", 3_000_000, Duration::from_secs(1));
-            s2.record_throughput_sample("wan-usb", 1_000_000, Duration::from_secs(1));
+        // Saturate 4 concurrent flows continuously across 10 active seconds with worse combined rate (20 + 8 = 28 < 38 Mbps),
+        // spaced so hysteresis reaches >= 3 checks (at -5s, -3s, -1s).
+        for sec_ago in [10u64, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
+            let t = now - Duration::from_secs(sec_ago);
+            s2.record_throughput_sample_at("wan-wifi", 2_500_000, Duration::from_secs(1), t, 4);
+            s2.record_throughput_sample_at("wan-usb", 1_000_000, Duration::from_secs(1), t, 4);
         }
-        assert!(s2.is_boost_paused_now());
+        assert!(s2.is_boost_paused_now(), "sustained saturated regression must trigger pause");
         assert_eq!(
             s2.boost_pause_reason.as_deref(),
             Some("Boost paused: no gain right now")
         );
+        assert!(!s2.boost_pause_log.is_empty());
+    }
+
+    #[test]
+    fn r1b_smart_affinity_pins_first_n_then_spills_and_honors_off_strict_and_bulk_exempt() {
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let usb = test_path("wan-usb", "Ethernet 2", 30.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), usb.clone()];
+
+        // 1. Default Smart mode (max 2 concurrent flows per domain):
+        //    First 2 flows to same domain stick to initial path; flows 3..8 spill across Adaptive!
+        let mut s = ProxyState::new();
+        for _ in 0..3 {
+            s.record_throughput_sample("wan-wifi", 4_000_000, Duration::from_secs(1)); // 32 Mbps
+            s.record_throughput_sample("wan-usb", 2_000_000, Duration::from_secs(1));  // 16 Mbps
+        }
+        let mut first_two = Vec::new();
+        for fid in 1..=2u64 {
+            let (sel, _) = s.select_path_for_target_with_bulk(&paths, None, Some("cdn.bulk.com:443"), false);
+            s.note_dispatch_for_target(fid, &sel, None, Some("cdn.bulk.com:443"));
+            *s.per_path_active.entry(sel.path_id.clone()).or_insert(0) += 1;
+            first_two.push(sel.path_id);
+        }
+        assert_eq!(first_two[0], first_two[1], "first 2 concurrent flows must stay pinned in Smart mode");
+        assert_eq!(s.active_domain_flows.get("bulk.com").copied(), Some(2));
+
+        // Flows 3..=8 exceed N=2 so Smart delegates them to normal Adaptive -> both paths used!
+        let mut all_picks = first_two.clone();
+        for fid in 3..=8u64 {
+            let (sel, _) = s.select_path_for_target_with_bulk(&paths, None, Some("cdn.bulk.com:443"), false);
+            s.note_dispatch_for_target(fid, &sel, None, Some("cdn.bulk.com:443"));
+            *s.per_path_active.entry(sel.path_id.clone()).or_insert(0) += 1;
+            all_picks.push(sel.path_id);
+        }
+        assert!(all_picks.iter().any(|id| id == "wan-wifi"));
+        assert!(all_picks.iter().any(|id| id == "wan-usb"), "flows #3+ must spill to secondary link");
+
+        // Releasing flows decrements active_domain_flows cleanly to zero.
+        for fid in 1..=8u64 {
+            s.release_domain_flow(fid);
+        }
+        assert!(s.active_domain_flows.is_empty());
+
+        // 2. Bulk exemption flag (X-Multinet-Bulk: 1) bypasses affinity even for flows #1 and #2!
+        s.per_path_active.clear();
+        let mut bulk_picks = Vec::new();
+        for fid in 10..=15u64 {
+            let (sel, _) = s.select_path_for_target_with_bulk(&paths, None, Some("single.example.com:443"), true);
+            s.note_dispatch_for_target(fid, &sel, None, Some("single.example.com:443"));
+            *s.per_path_active.entry(sel.path_id.clone()).or_insert(0) += 1;
+            bulk_picks.push(sel.path_id);
+        }
+        assert!(bulk_picks.iter().any(|id| id == "wan-wifi"));
+        assert!(bulk_picks.iter().any(|id| id == "wan-usb"), "bulk-exempt flows must use both links immediately");
+
+        // 3. Strict mode pins ALL concurrent non-bulk flows to the same domain; Off mode never pins.
+        let mut strict = ProxyState::new();
+        strict.reliability.affinity_mode = AffinityMode::Strict;
+        for _ in 0..3 {
+            strict.record_throughput_sample("wan-wifi", 4_000_000, Duration::from_secs(1));
+            strict.record_throughput_sample("wan-usb", 2_000_000, Duration::from_secs(1));
+        }
+        for fid in 1..=6u64 {
+            let (sel, _) = strict.select_path_for_target_with_bulk(&paths, None, Some("strict.site:443"), false);
+            strict.note_dispatch_for_target(fid, &sel, None, Some("strict.site:443"));
+            *strict.per_path_active.entry(sel.path_id.clone()).or_insert(0) += 1;
+            assert_eq!(sel.path_id, "wan-wifi", "Strict must keep all 6 flows pinned");
+        }
+
+        let mut off = ProxyState::new();
+        off.reliability.affinity_mode = AffinityMode::Off;
+        for _ in 0..3 {
+            off.record_throughput_sample("wan-wifi", 4_000_000, Duration::from_secs(1));
+            off.record_throughput_sample("wan-usb", 2_000_000, Duration::from_secs(1));
+        }
+        let mut off_picks = std::collections::HashSet::new();
+        for _fid in 1..=4u64 {
+            let (sel, _) = off.select_path_for_target_with_bulk(&paths, None, Some("off.site:443"), false);
+            *off.per_path_active.entry(sel.path_id.clone()).or_insert(0) += 1;
+            off_picks.insert(sel.path_id);
+        }
+        assert_eq!(off_picks.len(), 2, "Off mode must not restrict concurrent flows");
+        assert!(off.domain_affinity.is_empty());
+    }
+
+    #[test]
+    fn r1b_never_worse_demand_awareness_hysteresis_and_max_pause_frequency() {
+        let now = Instant::now();
+
+        // A. Low-demand video-like traffic (1 active flow, bursty / low Mbps) NEVER pauses Boost.
+        let mut low = ProxyState::new();
+        low.process_epoch = now - Duration::from_secs(300);
+        for i in 0..3 {
+            low.record_throughput_sample_at("wan-wifi", 5_000_000, Duration::from_secs(1), now - Duration::from_secs(20 + i), 4);
+        }
+        low.recent_combined_samples.clear();
+        for sec_ago in [8u64, 5, 2, 0] {
+            let t = now - Duration::from_secs(sec_ago);
+            low.record_throughput_sample_at("wan-wifi", 500_000, Duration::from_secs(1), t, 1);
+            low.record_throughput_sample_at("wan-usb", 250_000, Duration::from_secs(1), t, 1);
+        }
+        assert!(!low.is_boost_paused_now(), "low-demand video pattern must NEVER trigger pause");
+        assert_eq!(low.boost_pause_events_total, 0);
+
+        // B. Wi-Fi +-30% RF fluctuation alone (40 Mbps oscillating 28 <-> 52 Mbps with +8 Mbps Eth2) NEVER pauses Boost.
+        let mut fluct = ProxyState::new();
+        fluct.process_epoch = now - Duration::from_secs(300);
+        for i in 0..3 {
+            fluct.record_throughput_sample_at("wan-wifi", 5_000_000, Duration::from_secs(1), now - Duration::from_secs(20 + i), 4);
+        }
+        fluct.recent_combined_samples.clear();
+        let wifi_cycle_bytes = [3_500_000u64, 6_500_000, 3_500_000, 6_500_000, 3_500_000, 6_500_000, 3_500_000, 6_500_000];
+        for (idx, wb) in wifi_cycle_bytes.iter().enumerate() {
+            let t = now - Duration::from_secs((wifi_cycle_bytes.len() - idx) as u64);
+            fluct.record_throughput_sample_at("wan-wifi", *wb, Duration::from_secs(1), t, 4);
+            fluct.record_throughput_sample_at("wan-usb", 1_000_000, Duration::from_secs(1), t, 4);
+        }
+        assert!(!fluct.is_boost_paused_now(), "Wi-Fi +-30% fluctuation alone must NOT pause Boost");
+        assert_eq!(fluct.boost_pause_events_total, 0);
+
+        // C. Max pause frequency: no more than once per 2 minutes (120 s).
+        let mut freq = ProxyState::new();
+        freq.process_epoch = now - Duration::from_secs(500);
+        for i in 0..3 {
+            freq.record_throughput_sample_at("wan-wifi", 5_000_000, Duration::from_secs(1), now - Duration::from_secs(20 + i), 4);
+        }
+        freq.recent_combined_samples.clear();
+        for sec_ago in [10u64, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
+            let t = now - Duration::from_secs(sec_ago);
+            freq.record_throughput_sample_at("wan-wifi", 2_000_000, Duration::from_secs(1), t, 4);
+            freq.record_throughput_sample_at("wan-usb", 500_000, Duration::from_secs(1), t, 4);
+        }
+        assert_eq!(freq.boost_pause_events_total, 1);
+
+        // Simulate cooldown expiring only 30s after the first pause (< 120s max-frequency limit).
+        freq.boost_paused_until = Some(now - Duration::from_secs(1));
+        freq.last_boost_pause_at = Some(now - Duration::from_secs(30));
+        assert!(!freq.is_boost_paused_now());
+        for sec_ago in [10u64, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0] {
+            let t = now - Duration::from_secs(sec_ago);
+            freq.record_throughput_sample_at("wan-wifi", 2_000_000, Duration::from_secs(1), t, 4);
+            freq.record_throughput_sample_at("wan-usb", 500_000, Duration::from_secs(1), t, 4);
+        }
+        assert_eq!(
+            freq.boost_pause_events_total, 1,
+            "second pause within 120 s must be suppressed by max pause frequency"
+        );
+        assert!(!freq.is_boost_paused_now());
     }
 
     #[tokio::test]
@@ -4259,6 +4665,7 @@ mod tests {
             Duration::from_secs(2),
             None,
             None,
+            false,
         )
         .await
         .expect_err("safe site must never use phone link when no Wi-Fi/wired path exists");

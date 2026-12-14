@@ -16,9 +16,9 @@
 //! - Zero global route metric mutations (no setting 5 and 15).
 //! - Zero default route mutations or firewall modifications.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,211 @@ const STREAMING_FLOOR_GUARD_EXPLORE_EVERY_N: u64 = 20;
 const STREAMING_EWMA_ALPHA: f64 = 0.35;
 const STREAMING_HOST_STICKY_SECS: u64 = 5;
 const STREAMING_HOST_STICKY_MAX_LOAD: usize = 4;
+
+/// Default Mode A session affinity window per registrable domain (5 minutes).
+pub const DEFAULT_AFFINITY_WINDOW_SECS: u64 = 300;
+/// Sliding evaluation window (seconds) for the Never-Worse Guard.
+pub const DEFAULT_NEVER_WORSE_WINDOW_SECS: u64 = 10;
+/// Cooldown (seconds) before Never-Worse Guard automatically retries dual-path Boost.
+pub const NEVER_WORSE_RETRY_COOLDOWN_SECS: u64 = 20;
+/// Maximum allowed recent flow error rate (%) before Never-Worse Guard pauses Boost.
+pub const NEVER_WORSE_ERROR_RATE_PCT: f64 = 2.0;
+/// Transfer size threshold (1 GiB) requiring explicit confirmation before using the phone link.
+pub const DEFAULT_PHONE_DATA_CONFIRM_BYTES: u64 = 1_073_741_824;
+
+const DEFAULT_SAFE_BYPASS_DOMAINS: &[&str] = &[
+    // Banking & payment portals
+    "chase.com",
+    "bankofamerica.com",
+    "wellsfargo.com",
+    "citibank.com",
+    "hdfcbank.com",
+    "icicibank.com",
+    "sbi.co.in",
+    "onlinesbi.sbi",
+    "axisbank.com",
+    "kotak.com",
+    "paypal.com",
+    "stripe.com",
+    "razorpay.com",
+    "upi.org",
+    // Login, identity, and OTP endpoints
+    "accounts.google.com",
+    "login.microsoftonline.com",
+    "login.live.com",
+    "appleid.apple.com",
+    "auth0.com",
+    "okta.com",
+    "duosecurity.com",
+    // Game launchers & store accounts
+    "steampowered.com",
+    "store.steampowered.com",
+    "steamcommunity.com",
+    "epicgames.com",
+    "battle.net",
+    "blizzard.com",
+    "riotgames.com",
+    "ea.com",
+    "origin.com",
+    "ubisoft.com",
+    "xboxlive.com",
+];
+
+/// Built-in default list of safe/sensitive domains that stay off the phone/tethered link when
+/// "Safe sites use Wi-Fi only" is active.
+pub fn default_safe_bypass_domains() -> Vec<String> {
+    DEFAULT_SAFE_BYPASS_DOMAINS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_affinity_window_secs() -> u64 {
+    DEFAULT_AFFINITY_WINDOW_SECS
+}
+
+/// User-configurable Mode A reliability and data-safety guardrails around the Adaptive scheduler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReliabilitySettings {
+    /// Keep sensitive sites (banking, OTP/login, game launchers) on non-phone links (`"Safe sites use Wi-Fi only"`).
+    #[serde(default = "default_true")]
+    pub safe_sites_wifi_only: bool,
+    /// Additional user-configured domain names/suffixes excluded from the phone/tethered link.
+    #[serde(default)]
+    pub custom_bypass_domains: Vec<String>,
+    /// Session affinity window in seconds for sticking connections to a registrable domain (`0` disables).
+    #[serde(default = "default_affinity_window_secs")]
+    pub affinity_window_secs: u64,
+    /// Daily phone data limit in MiB (`0` = unlimited).
+    #[serde(default)]
+    pub phone_daily_limit_mib: u64,
+    /// Monthly phone data limit in MiB (`0` = unlimited).
+    #[serde(default)]
+    pub phone_monthly_limit_mib: u64,
+}
+
+impl Default for ReliabilitySettings {
+    fn default() -> Self {
+        Self {
+            safe_sites_wifi_only: true,
+            custom_bypass_domains: Vec::new(),
+            affinity_window_secs: DEFAULT_AFFINITY_WINDOW_SECS,
+            phone_daily_limit_mib: 0,
+            phone_monthly_limit_mib: 0,
+        }
+    }
+}
+
+/// Normalizes a hostname or `host:port` to its lowercase registrable domain (eTLD+1 heuristic),
+/// preserving IPv4/IPv6 addresses verbatim.
+pub fn extract_registrable_domain(host_or_dest: &str) -> String {
+    let bare = extract_target_host(host_or_dest).unwrap_or(host_or_dest);
+    let clean = bare.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() || clean.parse::<IpAddr>().is_ok() {
+        return clean;
+    }
+    let labels: Vec<&str> = clean.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() <= 2 {
+        return clean;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let is_two_level_cctld = matches!(
+        last_two.as_str(),
+        "co.uk"
+            | "org.uk"
+            | "ac.uk"
+            | "gov.uk"
+            | "co.in"
+            | "net.in"
+            | "org.in"
+            | "gov.in"
+            | "ac.in"
+            | "com.au"
+            | "net.au"
+            | "org.au"
+            | "co.jp"
+            | "ne.jp"
+            | "or.jp"
+            | "com.br"
+            | "com.cn"
+            | "co.nz"
+            | "co.za"
+            | "com.sg"
+            | "co.kr"
+    );
+    if is_two_level_cctld && labels.len() >= 3 {
+        labels[labels.len() - 3..].join(".")
+    } else {
+        last_two
+    }
+}
+
+/// Identifies whether a WAN path represents a metered / phone USB-tethered link rather than primary Wi-Fi/LAN.
+pub fn is_phone_tethered_path(path: &WanPathRecord) -> bool {
+    if path.is_metered {
+        return true;
+    }
+    let name_lower = path.interface_name.to_ascii_lowercase();
+    let id_lower = path.interface_id.to_ascii_lowercase();
+    for needle in [
+        "remote ndis",
+        "rndis",
+        "tether",
+        "usb",
+        "cellular",
+        "wwan",
+        "mobile",
+        "android",
+        "iphone",
+        "pixel",
+        "samsung",
+        "hotspot",
+        "ethernet 2",
+    ] {
+        if name_lower.contains(needle) || id_lower.contains(needle) {
+            return true;
+        }
+    }
+    matches!(path.kind, network_core::InterfaceKind::Ppp)
+}
+
+fn host_matches_domain_rule(host: &str, rule: &str) -> bool {
+    let h = extract_target_host(host)
+        .unwrap_or(host)
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let r = rule.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || r.is_empty() {
+        return false;
+    }
+    h == r || h.ends_with(&format!(".{r}"))
+}
+
+/// Returns true if `host` matches a built-in safe domain (when `safe_sites_wifi_only` is true)
+/// or any user-configured custom bypass domain.
+pub fn matches_bypass_domain(
+    host: &str,
+    safe_sites_wifi_only: bool,
+    custom_domains: &[String],
+) -> bool {
+    if custom_domains.iter().any(|rule| host_matches_domain_rule(host, rule)) {
+        return true;
+    }
+    if safe_sites_wifi_only
+        && DEFAULT_SAFE_BYPASS_DOMAINS
+            .iter()
+            .any(|rule| host_matches_domain_rule(host, rule))
+    {
+        return true;
+    }
+    false
+}
 
 /// Usage profile controlling how Mode A `Adaptive` tunes its floor guard, EWMA, jitter, and host affinity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -307,6 +512,39 @@ pub struct LocalProxyTelemetry {
     /// Timestamped log of Mode A usage profile changes (most recent transitions).
     #[serde(default)]
     pub usage_profile_history: Vec<UsageProfileChangeRecord>,
+    /// True when the Never-Worse Guard paused multi-link Boost and fell back to the best single link.
+    #[serde(default)]
+    pub boost_paused: bool,
+    /// Human-readable reason when Never-Worse Guard pauses Boost (e.g. `"Boost paused: no gain right now"`).
+    #[serde(default)]
+    pub boost_pause_reason: Option<String>,
+    /// Remaining seconds before Never-Worse Guard automatically retries dual-path Boost.
+    #[serde(default)]
+    pub boost_pause_retry_in_secs: Option<u64>,
+    /// Recent sliding-window flow error rate percentage (0.0 - 100.0).
+    #[serde(default)]
+    pub recent_error_rate_pct: f64,
+    /// Total bytes sent/received on phone/tethered links today.
+    #[serde(default)]
+    pub phone_daily_used_bytes: u64,
+    /// Total bytes sent/received on phone/tethered links this month.
+    #[serde(default)]
+    pub phone_monthly_used_bytes: u64,
+    /// Highest configured phone budget utilization percentage (`0.0` if unlimited).
+    #[serde(default)]
+    pub phone_usage_pct: f64,
+    /// True when phone data consumption has reached at least 80% of a configured daily/monthly limit.
+    #[serde(default)]
+    pub phone_warn_80: bool,
+    /// True when phone data consumption has reached 100% of a configured limit and phone link is stopped.
+    #[serde(default)]
+    pub phone_blocked_100: bool,
+    /// Total flows restricted off the phone link due to the safe-sites/bypass rules.
+    #[serde(default)]
+    pub bypass_routed_flows: u64,
+    /// Number of active registrable-domain affinity bindings inside the configured window.
+    #[serde(default)]
+    pub active_affinity_domains: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -416,6 +654,20 @@ struct ProxyState {
     recent_flow_diagnostics: Vec<FlowDiagnosticRecord>,
     completed_flow_spans: Vec<FlowExecutionSpan>,
     flow_dispatch_snapshots: HashMap<u64, DispatchSnapshot>,
+    reliability: ReliabilitySettings,
+    /// Registrable-domain session affinity: `domain -> (path_id, pinned_at)`.
+    domain_affinity: HashMap<String, (String, Instant)>,
+    /// Sliding outcome log (`true` = healthy completion, `false` = connect/relay error).
+    recent_flow_outcomes: VecDeque<(Instant, bool)>,
+    /// Recent throughput samples across all paths `(recorded_at, path_id, bytes, duration)`.
+    recent_combined_samples: VecDeque<(Instant, String, u64, Duration)>,
+    /// Never-Worse Guard pause state: when set and in the future, dual-path Boost falls back to best single link.
+    boost_paused_until: Option<Instant>,
+    boost_pause_reason: Option<String>,
+    boost_pause_events_total: u64,
+    phone_daily_used_bytes: u64,
+    phone_monthly_used_bytes: u64,
+    bypass_routed_flows: u64,
 }
 
 impl ProxyState {
@@ -453,6 +705,209 @@ impl ProxyState {
             recent_flow_diagnostics: Vec::new(),
             completed_flow_spans: Vec::new(),
             flow_dispatch_snapshots: HashMap::new(),
+            reliability: ReliabilitySettings::default(),
+            domain_affinity: HashMap::new(),
+            recent_flow_outcomes: VecDeque::new(),
+            recent_combined_samples: VecDeque::new(),
+            boost_paused_until: None,
+            boost_pause_reason: None,
+            boost_pause_events_total: 0,
+            phone_daily_used_bytes: 0,
+            phone_monthly_used_bytes: 0,
+            bypass_routed_flows: 0,
+        }
+    }
+
+    fn phone_usage_status(&self) -> (f64, bool, bool) {
+        let mut max_pct = 0.0_f64;
+        if self.reliability.phone_daily_limit_mib > 0 {
+            let limit = (self.reliability.phone_daily_limit_mib as f64) * 1_048_576.0;
+            max_pct = max_pct.max((self.phone_daily_used_bytes as f64 / limit) * 100.0);
+        }
+        if self.reliability.phone_monthly_limit_mib > 0 {
+            let limit = (self.reliability.phone_monthly_limit_mib as f64) * 1_048_576.0;
+            max_pct = max_pct.max((self.phone_monthly_used_bytes as f64 / limit) * 100.0);
+        }
+        (max_pct, max_pct >= 80.0, max_pct >= 100.0)
+    }
+
+    fn record_phone_bytes(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.phone_daily_used_bytes = self.phone_daily_used_bytes.saturating_add(bytes);
+            self.phone_monthly_used_bytes = self.phone_monthly_used_bytes.saturating_add(bytes);
+        }
+    }
+
+    fn recent_error_rate_pct(&self) -> f64 {
+        let now = Instant::now();
+        let cutoff = Duration::from_secs(60);
+        let mut total = 0usize;
+        let mut failed = 0usize;
+        for (ts, ok) in &self.recent_flow_outcomes {
+            if now.duration_since(*ts) <= cutoff {
+                total += 1;
+                if !ok {
+                    failed += 1;
+                }
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            (failed as f64 / total as f64) * 100.0
+        }
+    }
+
+    fn record_flow_outcome(&mut self, ok: bool) {
+        let now = Instant::now();
+        while self.recent_flow_outcomes.len() >= 100 {
+            self.recent_flow_outcomes.pop_front();
+        }
+        self.recent_flow_outcomes.push_back((now, ok));
+
+        let cutoff = Duration::from_secs(60);
+        let mut total = 0usize;
+        let mut failed = 0usize;
+        for (ts, s) in &self.recent_flow_outcomes {
+            if now.duration_since(*ts) <= cutoff {
+                total += 1;
+                if !s {
+                    failed += 1;
+                }
+            }
+        }
+        if total >= 10 && (failed as f64 / total as f64) * 100.0 > NEVER_WORSE_ERROR_RATE_PCT {
+            self.boost_paused_until =
+                Some(now + Duration::from_secs(NEVER_WORSE_RETRY_COOLDOWN_SECS));
+            self.boost_pause_reason = Some("Boost paused: high link error rate".to_string());
+            self.boost_pause_events_total = self.boost_pause_events_total.saturating_add(1);
+        }
+    }
+
+    fn evaluate_never_worse_throughput(&mut self) {
+        let now = Instant::now();
+        let window = Duration::from_secs(DEFAULT_NEVER_WORSE_WINDOW_SECS);
+        while let Some((ts, _, _, _)) = self.recent_combined_samples.front() {
+            if now.duration_since(*ts) > window {
+                self.recent_combined_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.is_boost_paused_now() {
+            return;
+        }
+        if self.recent_combined_samples.len() < 4 {
+            return;
+        }
+        let mut distinct_paths: HashMap<&str, (u64, f64)> = HashMap::new();
+        let mut total_bytes = 0u64;
+        for (_, pid, b, dur) in &self.recent_combined_samples {
+            total_bytes = total_bytes.saturating_add(*b);
+            let entry = distinct_paths.entry(pid.as_str()).or_insert((0, 0.0));
+            entry.0 = entry.0.saturating_add(*b);
+            entry.1 += dur.as_secs_f64().max(0.005);
+        }
+        if distinct_paths.len() < 2 || total_bytes < 262_144 {
+            return;
+        }
+        let mut combined_window_bps = 0.0_f64;
+        for (b, secs) in distinct_paths.values() {
+            combined_window_bps += (*b as f64 * 8.0) / (*secs).max(0.05);
+        }
+        let peak_half_life = self.usage_profile.peak_decay_half_life_secs();
+        let min_samples = self.usage_profile.floor_guard_min_samples();
+        let mut best_single_bps = 0.0_f64;
+        let mut any_qualified_peak = false;
+        for pid in distinct_paths.keys() {
+            if let Some(tp) = self.path_throughput.get(*pid) {
+                if tp.sample_count >= min_samples {
+                    if let Some(ewma) = tp.ewma_bps {
+                        any_qualified_peak = true;
+                        let peak = tp.decayed_peak_toward_with_half_life(ewma, peak_half_life);
+                        if peak > best_single_bps {
+                            best_single_bps = peak;
+                        }
+                    }
+                }
+            }
+        }
+        if any_qualified_peak
+            && best_single_bps > 0.0
+            && combined_window_bps < best_single_bps * DOWNLOAD_FLOOR_RATIO
+        {
+            self.boost_paused_until =
+                Some(now + Duration::from_secs(NEVER_WORSE_RETRY_COOLDOWN_SECS));
+            self.boost_pause_reason = Some("Boost paused: no gain right now".to_string());
+            self.boost_pause_events_total = self.boost_pause_events_total.saturating_add(1);
+        }
+    }
+
+    fn is_boost_paused_now(&mut self) -> bool {
+        let Some(until) = self.boost_paused_until else {
+            return false;
+        };
+        let now = Instant::now();
+        if now < until {
+            true
+        } else {
+            // Auto-retry expired: reset window and clear pause so Mode A re-evaluates cleanly.
+            self.boost_paused_until = None;
+            self.boost_pause_reason = None;
+            self.recent_combined_samples.clear();
+            false
+        }
+    }
+
+    fn best_single_path<'a>(&self, pool: &[&'a WanPathRecord]) -> &'a WanPathRecord {
+        pool.iter()
+            .copied()
+            .max_by(|a, b| {
+                let a_non_phone = u8::from(!is_phone_tethered_path(a));
+                let b_non_phone = u8::from(!is_phone_tethered_path(b));
+                let a_bps = self
+                    .path_throughput
+                    .get(&a.path_id)
+                    .and_then(|tp| tp.ewma_bps)
+                    .unwrap_or_else(|| self.effective_path_bps(a));
+                let b_bps = self
+                    .path_throughput
+                    .get(&b.path_id)
+                    .and_then(|tp| tp.ewma_bps)
+                    .unwrap_or_else(|| self.effective_path_bps(b));
+                a_bps
+                    .total_cmp(&b_bps)
+                    .then_with(|| a_non_phone.cmp(&b_non_phone))
+            })
+            .unwrap_or(pool[0])
+    }
+
+    fn record_domain_affinity(&mut self, target_host: Option<&str>, path_id: &str) {
+        if self.reliability.affinity_window_secs == 0 {
+            return;
+        }
+        let Some(host) = target_host.filter(|h| !h.is_empty()) else {
+            return;
+        };
+        let reg = extract_registrable_domain(host);
+        if reg.is_empty() {
+            return;
+        }
+        let max_age = Duration::from_secs(self.reliability.affinity_window_secs);
+        if self.domain_affinity.len() >= 1024 {
+            self.domain_affinity
+                .retain(|_, (_, ts)| ts.elapsed() <= max_age);
+            if self.domain_affinity.len() >= 1024 {
+                self.domain_affinity.clear();
+            }
+        }
+        let should_update = match self.domain_affinity.get(&reg) {
+            Some((existing_id, ts)) => existing_id != path_id || ts.elapsed() > max_age,
+            None => true,
+        };
+        if should_update {
+            self.domain_affinity
+                .insert(reg, (path_id.to_string(), Instant::now()));
         }
     }
 
@@ -613,6 +1068,13 @@ impl ProxyState {
 
         let fair = self.path_fair_state.entry(path_id.to_string()).or_default();
         fair.bytes_ewma_bps = new_ewma;
+
+        while self.recent_combined_samples.len() >= 256 {
+            self.recent_combined_samples.pop_front();
+        }
+        self.recent_combined_samples
+            .push_back((now, path_id.to_string(), bytes, elapsed));
+        self.evaluate_never_worse_throughput();
     }
 
     fn effective_load(&self, path_id: &str) -> usize {
@@ -845,6 +1307,9 @@ impl ProxyState {
             self.scheduler_round_robin_index = self.scheduler_round_robin_index.wrapping_add(1);
             let sel = healthy_paths[idx].clone();
             let fb = healthy_paths.iter().find(|p| p.path_id != sel.path_id).cloned();
+            if healthy_paths.len() == 1 {
+                self.record_domain_affinity(target_host, &sel.path_id);
+            }
             return (sel, fb);
         }
 
@@ -861,6 +1326,18 @@ impl ProxyState {
 
         if self.scheduling_policy == ProxySchedulingPolicy::BalancedEqualShare {
             return self.pick_path_equal_share(&pool, workload_hint_bytes);
+        }
+
+        // Never-Worse Guard: if Boost is paused due to aggregate slowdown or >2% error rate,
+        // route directly to the best single healthy link until the retry cooldown expires.
+        if self.is_boost_paused_now() {
+            let best = self.best_single_path(&pool);
+            let fb = pool
+                .iter()
+                .copied()
+                .find(|p| p.path_id != best.path_id)
+                .cloned();
+            return (best.clone(), fb);
         }
 
         // Bounded cold-start: explore an unmeasured idle path once before committing load to it,
@@ -944,6 +1421,16 @@ impl ProxyState {
                 && predicted_combined_bps < best_single_bps * floor_ratio
             {
                 if let Some(best_path) = best_single_path {
+                    // If a domain was pinned to a path that fell below Floor Guard, clear its affinity
+                    // so subsequent flows re-evaluate cleanly.
+                    if let Some(host) = target_host.filter(|h| !h.is_empty()) {
+                        let reg = extract_registrable_domain(host);
+                        if let Some((pinned_id, _)) = self.domain_affinity.get(&reg) {
+                            if pinned_id != &best_path.path_id {
+                                self.domain_affinity.remove(&reg);
+                            }
+                        }
+                    }
                     self.floor_guard_forced_count = self.floor_guard_forced_count.wrapping_add(1);
                     let other_path = pool
                         .iter()
@@ -961,6 +1448,38 @@ impl ProxyState {
                 }
             } else {
                 self.floor_guard_forced_count = 0;
+            }
+        }
+
+        // Registrable-domain Session Affinity (default 5 min in Download profile):
+        // Keeps connections to the same registrable domain on one path until window expiry,
+        // path death/failures, or Floor Guard / Never-Worse fallback, while letting different
+        // domains spread across all healthy links.
+        if self.usage_profile == UsageProfile::Download && self.reliability.affinity_window_secs > 0 {
+            if let Some(host) = target_host.filter(|h| !h.is_empty()) {
+                let reg = extract_registrable_domain(host);
+                let max_age = Duration::from_secs(self.reliability.affinity_window_secs);
+                if let Some((pinned_path_id, pinned_at)) = self.domain_affinity.get(&reg).cloned() {
+                    if pinned_at.elapsed() <= max_age {
+                        if let Some(&pinned_path) = pool.iter().find(|p| p.path_id == pinned_path_id) {
+                            let fails = self
+                                .path_consecutive_failures
+                                .get(&pinned_path.path_id)
+                                .copied()
+                                .unwrap_or(0);
+                            if pinned_path.state != PathHealth::Degraded && fails == 0 {
+                                let fb = pool
+                                    .iter()
+                                    .copied()
+                                    .find(|p| p.path_id != pinned_path.path_id)
+                                    .cloned();
+                                return (pinned_path.clone(), fb);
+                            }
+                        }
+                    }
+                    // Expired, missing from healthy pool, or degraded -> drop stale pin so Adaptive re-pins.
+                    self.domain_affinity.remove(&reg);
+                }
             }
         }
 
@@ -1021,6 +1540,7 @@ impl ProxyState {
             let sel = scored[0].1.clone();
             let fb = scored.get(1).map(|(_, p)| (*p).clone());
             self.record_host_sticky_target(target_host, &sel.path_id);
+            self.record_domain_affinity(target_host, &sel.path_id);
             return (sel, fb);
         }
 
@@ -1048,6 +1568,7 @@ impl ProxyState {
         let sel = scored[0].1.clone();
         let fb = scored.get(1).map(|(_, p)| (*p).clone());
         self.record_host_sticky_target(target_host, &sel.path_id);
+        self.record_domain_affinity(target_host, &sel.path_id);
         (sel, fb)
     }
 }
@@ -1298,6 +1819,60 @@ impl LocalProxyServer {
         self.state.lock().await.usage_profile
     }
 
+    /// Updates Mode A reliability and data-safety guardrails (bypass list, affinity window, phone limits).
+    pub async fn set_reliability_settings(&self, settings: ReliabilitySettings) -> ReliabilitySettings {
+        let mut s = self.state.lock().await;
+        let sanitized = ReliabilitySettings {
+            safe_sites_wifi_only: settings.safe_sites_wifi_only,
+            custom_bypass_domains: settings
+                .custom_bypass_domains
+                .into_iter()
+                .map(|d| d.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect(),
+            affinity_window_secs: settings.affinity_window_secs,
+            phone_daily_limit_mib: settings.phone_daily_limit_mib,
+            phone_monthly_limit_mib: settings.phone_monthly_limit_mib,
+        };
+        if sanitized.affinity_window_secs == 0 {
+            s.domain_affinity.clear();
+        }
+        s.reliability = sanitized.clone();
+        sanitized
+    }
+
+    /// Returns active Mode A reliability settings.
+    pub async fn reliability_settings(&self) -> ReliabilitySettings {
+        self.state.lock().await.reliability.clone()
+    }
+
+    /// Seeds persisted phone data consumption bytes into the proxy engine on startup / day rollover.
+    pub async fn seed_phone_data_usage(&self, daily_bytes: u64, monthly_bytes: u64) {
+        let mut s = self.state.lock().await;
+        s.phone_daily_used_bytes = daily_bytes;
+        s.phone_monthly_used_bytes = monthly_bytes;
+    }
+
+    /// Resets live phone data counters (e.g., when user resets daily/monthly counter in settings).
+    pub async fn reset_phone_data_usage(&self, reset_daily: bool, reset_monthly: bool) {
+        let mut s = self.state.lock().await;
+        if reset_daily {
+            s.phone_daily_used_bytes = 0;
+        }
+        if reset_monthly {
+            s.phone_monthly_used_bytes = 0;
+        }
+    }
+
+    /// Clears Never-Worse Guard pause immediately (useful when user reconnects or tests links).
+    pub async fn clear_boost_pause(&self) {
+        let mut s = self.state.lock().await;
+        s.boost_paused_until = None;
+        s.boost_pause_reason = None;
+        s.recent_combined_samples.clear();
+        s.recent_flow_outcomes.clear();
+    }
+
     /// Benchmark-only: clears all adaptive/equal-share scheduler state (`path_throughput` including
     /// decayed peak data, `path_fair_state`, and floor-guard counters) so each benchmark trial starts
     /// clean. Do not call during normal user traffic.
@@ -1307,6 +1882,11 @@ impl LocalProxyServer {
         s.path_fair_state.clear();
         s.path_rtt_jitter_ms.clear();
         s.host_sticky_path.clear();
+        s.domain_affinity.clear();
+        s.recent_combined_samples.clear();
+        s.recent_flow_outcomes.clear();
+        s.boost_paused_until = None;
+        s.boost_pause_reason = None;
         s.floor_guard_forced_count = 0;
         s.floor_guard_forced_total = 0;
         s.floor_guard_explore_total = 0;
@@ -1341,7 +1921,28 @@ impl LocalProxyServer {
 
     /// Captures a snapshot of live proxy telemetry.
     pub async fn snapshot_telemetry(&self) -> LocalProxyTelemetry {
-        let s = self.state.lock().await;
+        let mut s = self.state.lock().await;
+        let boost_paused = s.is_boost_paused_now();
+        let boost_pause_reason = if boost_paused {
+            s.boost_pause_reason.clone()
+        } else {
+            None
+        };
+        let boost_pause_retry_in_secs = s.boost_paused_until.and_then(|until| {
+            let now = Instant::now();
+            (now < until).then(|| until.duration_since(now).as_secs().max(1))
+        });
+        let recent_error_rate_pct = s.recent_error_rate_pct();
+        let (phone_usage_pct, phone_warn_80, phone_blocked_100) = s.phone_usage_status();
+        let active_affinity_domains = if s.reliability.affinity_window_secs > 0 {
+            let max_age = Duration::from_secs(s.reliability.affinity_window_secs);
+            s.domain_affinity
+                .values()
+                .filter(|(_, ts)| ts.elapsed() <= max_age)
+                .count()
+        } else {
+            0
+        };
 
         let mut latencies = s
             .failover_records
@@ -1398,6 +1999,17 @@ impl LocalProxyServer {
             floor_guard_explore_total: s.floor_guard_explore_total,
             usage_profile: s.usage_profile,
             usage_profile_history: s.usage_profile_history.clone(),
+            boost_paused,
+            boost_pause_reason,
+            boost_pause_retry_in_secs,
+            recent_error_rate_pct,
+            phone_daily_used_bytes: s.phone_daily_used_bytes,
+            phone_monthly_used_bytes: s.phone_monthly_used_bytes,
+            phone_usage_pct,
+            phone_warn_80,
+            phone_blocked_100,
+            bypass_routed_flows: s.bypass_routed_flows,
+            active_affinity_domains,
         }
     }
 }
@@ -1549,6 +2161,7 @@ async fn handle_socks5(
     if client.write_all(&reply).await.is_err() {
         let completed_at_ms = crate::wan_registry::current_time_ms();
         let mut s = state.lock().await;
+        s.record_flow_outcome(false);
         s.record_flow_span(FlowExecutionSpan {
             flow_id,
             path_id: selected_path.path_id.clone(),
@@ -1580,10 +2193,16 @@ async fn handle_socks5(
         *s.per_path_total.entry(selected_path.path_id.clone()).or_insert(0) += 1;
     }
 
-    let (tx_bytes, rx_bytes) = relay_bidirectional_data_with_metrics(
+    let is_phone_path = is_phone_tethered_path(&selected_path);
+    let (tx_bytes, rx_bytes, remote_error) = relay_bidirectional_data_with_metrics(
         client,
         bound_socket,
-        Some((Arc::clone(&state), selected_path.path_id.clone())),
+        Some(RelayMetricsContext {
+            state: Arc::clone(&state),
+            path_id: selected_path.path_id.clone(),
+            is_phone_path,
+            idle_timeout: config.idle_timeout,
+        }),
     )
     .await;
     let completed_at_ms = crate::wan_registry::current_time_ms();
@@ -1595,6 +2214,7 @@ async fn handle_socks5(
         s.active_flows = s.active_flows.saturating_sub(1);
         s.total_tx_bytes = s.total_tx_bytes.saturating_add(tx_bytes);
         s.total_rx_bytes = s.total_rx_bytes.saturating_add(rx_bytes);
+        s.record_flow_outcome(!remote_error);
 
         if let Some(active) = s.per_path_active.get_mut(&selected_path.path_id) {
             *active = active.saturating_sub(1);
@@ -1616,7 +2236,7 @@ async fn handle_socks5(
             transfer_ms,
             rx_bytes,
             tx_bytes,
-            success: rx_bytes > 0 || tx_bytes > 0,
+            success: !remote_error && (rx_bytes > 0 || tx_bytes > 0),
             ..Default::default()
         });
     }
@@ -1798,6 +2418,7 @@ async fn handle_http_connect(
     if client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_err() {
         let completed_at_ms = crate::wan_registry::current_time_ms();
         let mut s = state.lock().await;
+        s.record_flow_outcome(false);
         if let Some(hint) = workload_hint_bytes {
             let pending = s.per_path_pending_hint_bytes.entry(selected_path.path_id.clone()).or_insert(0);
             *pending = pending.saturating_sub(hint);
@@ -1833,10 +2454,16 @@ async fn handle_http_connect(
         *s.per_path_total.entry(selected_path.path_id.clone()).or_insert(0) += 1;
     }
 
-    let (tx_bytes, rx_bytes) = relay_bidirectional_data_with_metrics(
+    let is_phone_path = is_phone_tethered_path(&selected_path);
+    let (tx_bytes, rx_bytes, remote_error) = relay_bidirectional_data_with_metrics(
         client,
         bound_socket,
-        Some((Arc::clone(&state), selected_path.path_id.clone())),
+        Some(RelayMetricsContext {
+            state: Arc::clone(&state),
+            path_id: selected_path.path_id.clone(),
+            is_phone_path,
+            idle_timeout: config.idle_timeout,
+        }),
     )
     .await;
     let completed_at_ms = crate::wan_registry::current_time_ms();
@@ -1847,6 +2474,7 @@ async fn handle_http_connect(
         s.active_flows = s.active_flows.saturating_sub(1);
         s.total_tx_bytes = s.total_tx_bytes.saturating_add(tx_bytes);
         s.total_rx_bytes = s.total_rx_bytes.saturating_add(rx_bytes);
+        s.record_flow_outcome(!remote_error);
 
         if let Some(active) = s.per_path_active.get_mut(&selected_path.path_id) {
             *active = active.saturating_sub(1);
@@ -1872,7 +2500,7 @@ async fn handle_http_connect(
             transfer_ms,
             rx_bytes,
             tx_bytes,
-            success: rx_bytes > 0 || tx_bytes > 0,
+            success: !remote_error && (rx_bytes > 0 || tx_bytes > 0),
             ..Default::default()
         });
     }
@@ -1958,52 +2586,85 @@ async fn dispatch_outbound_connection(
             })
             .collect();
 
-        if healthy_paths.is_empty() {
+        let candidate_paths: Vec<WanPathRecord> = if !healthy_paths.is_empty() {
+            healthy_paths
+        } else {
             // Fall back only to non-unhealthy available eligible paths if all remaining had transient fails >= 3
-            let any_up: Vec<WanPathRecord> = reg
-                .list_paths()
+            reg.list_paths()
                 .into_iter()
                 .filter(|p| p.is_eligible && p.available && p.state != PathHealth::Unhealthy)
-                .collect();
-            if any_up.is_empty() {
-                let err_msg = format!(
-                    "No active physical network interfaces available for routing (total registered: {total_count}, healthy: 0)"
-                );
-                eprintln!("[FLOW #{flow_id}][{protocol}] dispatch failed: scheduler starvation ({err_msg})");
-                warn!("Flow #{flow_id} [{protocol}] dispatch failed: scheduler starvation ({err_msg})");
+                .collect()
+        };
 
-                let diag = FlowDiagnosticRecord {
-                    flow_id,
-                    timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-                    protocol: protocol.to_string(),
-                    target_dest: target_dest.to_string(),
-                    resolved_ip: None,
-                    selected_path_id: None,
-                    selected_interface_name: None,
-                    selected_if_index: None,
-                    local_ip: None,
-                    socket_bind_result: "Skipped: scheduler starvation".to_string(),
-                    setsockopt_result: None,
-                    getsockopt_readback: None,
-                    raw_os_error: None,
-                    io_error: Some(err_msg.clone()),
-                    connect_latency_ms: 0.0,
-                    total_attempt_duration_ms: total_start.elapsed().as_secs_f64() * 1000.0,
-                    failover_attempted: false,
-                    failover_outcome: None,
-                    success: false,
-                };
-                s.record_flow_diagnostic(diag);
-                return Err(err_msg);
-            }
-            let (sel, fb) = s.select_path_for_target(&any_up, workload_hint_bytes, target_host);
-            s.note_dispatch(flow_id, &sel, workload_hint_bytes);
-            (sel, fb)
-        } else {
-            let (sel, fb) = s.select_path_for_target(&healthy_paths, workload_hint_bytes, target_host);
-            s.note_dispatch(flow_id, &sel, workload_hint_bytes);
-            (sel, fb)
+        if candidate_paths.is_empty() {
+            let err_msg = format!(
+                "No active physical network interfaces available for routing (total registered: {total_count}, healthy: 0)"
+            );
+            eprintln!("[FLOW #{flow_id}][{protocol}] dispatch failed: scheduler starvation ({err_msg})");
+            warn!("Flow #{flow_id} [{protocol}] dispatch failed: scheduler starvation ({err_msg})");
+
+            let diag = FlowDiagnosticRecord {
+                flow_id,
+                timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                protocol: protocol.to_string(),
+                target_dest: target_dest.to_string(),
+                resolved_ip: None,
+                selected_path_id: None,
+                selected_interface_name: None,
+                selected_if_index: None,
+                local_ip: None,
+                socket_bind_result: "Skipped: scheduler starvation".to_string(),
+                setsockopt_result: None,
+                getsockopt_readback: None,
+                raw_os_error: None,
+                io_error: Some(err_msg.clone()),
+                connect_latency_ms: 0.0,
+                total_attempt_duration_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                failover_attempted: false,
+                failover_outcome: None,
+                success: false,
+            };
+            s.record_flow_diagnostic(diag);
+            s.record_flow_outcome(false);
+            return Err(err_msg);
         }
+
+        // NM-08.R1 Bypass List ("Safe sites use Wi-Fi only") & Phone Data Cap enforcement.
+        let is_bypass_domain = target_host.is_some_and(|host| {
+            matches_bypass_domain(
+                host,
+                s.reliability.safe_sites_wifi_only,
+                &s.reliability.custom_bypass_domains,
+            )
+        });
+        let (_, _, phone_blocked_100) = s.phone_usage_status();
+        let filtered_paths: Vec<WanPathRecord> = candidate_paths
+            .into_iter()
+            .filter(|p| {
+                let is_phone = is_phone_tethered_path(p);
+                !(is_phone && (is_bypass_domain || phone_blocked_100))
+            })
+            .collect();
+
+        if filtered_paths.is_empty() {
+            let err_msg = if is_bypass_domain {
+                format!(
+                    "Safe-site bypass rule keeps {} on Wi-Fi only, and no Wi-Fi/wired path is available",
+                    target_dest
+                )
+            } else {
+                "Phone data limit reached (100%); phone link stopped and no Wi-Fi/wired path is available".to_string()
+            };
+            s.record_flow_outcome(false);
+            return Err(err_msg);
+        }
+        if is_bypass_domain {
+            s.bypass_routed_flows = s.bypass_routed_flows.saturating_add(1);
+        }
+
+        let (sel, fb) = s.select_path_for_target(&filtered_paths, workload_hint_bytes, target_host);
+        s.note_dispatch(flow_id, &sel, workload_hint_bytes);
+        (sel, fb)
     };
 
     let target_addr = match resolve_target_socket_addr(target_dest, selected_path.local_ip.is_ipv4()).await {
@@ -2193,6 +2854,7 @@ async fn dispatch_outbound_connection(
                             success: false,
                         };
                         s.record_flow_diagnostic(diag);
+                        s.record_flow_outcome(false);
                         Err(format!("Both primary ({primary_err}) and fallback ({fb_err}) failed"))
                     }
                 }
@@ -2220,6 +2882,7 @@ async fn dispatch_outbound_connection(
                     success: false,
                 };
                 s.record_flow_diagnostic(diag);
+                s.record_flow_outcome(false);
                 Err(format!("Primary path {} failed and no healthy fallback WAN available: {primary_err}", selected_path.interface_name))
             }
         }
@@ -2402,24 +3065,43 @@ async fn connect_pinned_tcp_socket(
     }
 }
 
-/// Transparently relays bidirectional stream data between client and remote target,
-/// updating recent per-path throughput EWMA periodically and on completion.
+struct RelayMetricsContext {
+    state: Arc<Mutex<ProxyState>>,
+    path_id: String,
+    is_phone_path: bool,
+    idle_timeout: Duration,
+}
+
+/// Transparently relays bidirectional stream data between client and remote target using fixed
+/// 32 KiB streaming buffers (O(1) memory per flow), backpressure via `write_all`, an activity-resetting
+/// idle timeout (so long transfers keep flowing without stalling), live phone byte accounting, and
+/// periodic throughput EWMA sampling. Returns `(tx_bytes, rx_bytes, remote_error)`.
 async fn relay_bidirectional_data_with_metrics(
     client: TcpStream,
     remote: TcpStream,
-    metrics_ctx: Option<(Arc<Mutex<ProxyState>>, String)>,
-) -> (u64, u64) {
-    use std::sync::atomic::AtomicU64;
-
+    metrics_ctx: Option<RelayMetricsContext>,
+) -> (u64, u64, bool) {
+    let relay_start = Instant::now();
     let (mut client_read, mut client_write) = client.into_split();
     let (mut remote_read, mut remote_write) = remote.into_split();
-    let shared_window_bytes = if let Some((ref state_ref, ref path_id)) = metrics_ctx {
-        state_ref.lock().await.begin_path_relay(path_id)
+    let shared_window_bytes = if let Some(ref ctx) = metrics_ctx {
+        ctx.state.lock().await.begin_path_relay(&ctx.path_id)
     } else {
         Arc::new(AtomicU64::new(0))
     };
+    let track_phone = metrics_ctx.as_ref().is_some_and(|c| c.is_phone_path);
+    let live_phone_bytes = Arc::new(AtomicU64::new(0));
+    let last_activity_rel_ms = Arc::new(AtomicU64::new(0));
+    let remote_error = Arc::new(AtomicBool::new(false));
+    let idle_timeout = metrics_ctx
+        .as_ref()
+        .map(|c| c.idle_timeout)
+        .unwrap_or(Duration::ZERO);
+
     let wb_tx = Arc::clone(&shared_window_bytes);
-    let wb_rx = Arc::clone(&shared_window_bytes);
+    let pb_tx = Arc::clone(&live_phone_bytes);
+    let act_tx = Arc::clone(&last_activity_rel_ms);
+    let rem_err_tx = Arc::clone(&remote_error);
 
     let mut client_to_remote = tokio::spawn(async move {
         let mut total_tx = 0u64;
@@ -2432,17 +3114,27 @@ async fn relay_bidirectional_data_with_metrics(
                 }
                 Ok(n) => {
                     if remote_write.write_all(&buf[..n]).await.is_err() {
+                        rem_err_tx.store(true, Ordering::Relaxed);
                         break;
                     }
                     let u = n as u64;
                     total_tx = total_tx.saturating_add(u);
                     wb_tx.fetch_add(u, Ordering::Relaxed);
+                    if track_phone {
+                        pb_tx.fetch_add(u, Ordering::Relaxed);
+                    }
+                    act_tx.store(relay_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }
                 Err(_) => break,
             }
         }
         total_tx
     });
+
+    let wb_rx = Arc::clone(&shared_window_bytes);
+    let pb_rx = Arc::clone(&live_phone_bytes);
+    let act_rx = Arc::clone(&last_activity_rel_ms);
+    let rem_err_rx = Arc::clone(&remote_error);
 
     let mut remote_to_client = tokio::spawn(async move {
         let mut total_rx = 0u64;
@@ -2460,8 +3152,15 @@ async fn relay_bidirectional_data_with_metrics(
                     let u = n as u64;
                     total_rx = total_rx.saturating_add(u);
                     wb_rx.fetch_add(u, Ordering::Relaxed);
+                    if track_phone {
+                        pb_rx.fetch_add(u, Ordering::Relaxed);
+                    }
+                    act_rx.store(relay_start.elapsed().as_millis() as u64, Ordering::Relaxed);
                 }
-                Err(_) => break,
+                Err(_) => {
+                    rem_err_rx.store(true, Ordering::Relaxed);
+                    break;
+                }
             }
         }
         total_rx
@@ -2486,19 +3185,44 @@ async fn relay_bidirectional_data_with_metrics(
                 rx_done = true;
                 final_rx = res.unwrap_or(0);
             }
-            _ = ticker.tick(), if metrics_ctx.is_some() => {
-                if let Some((ref state_ref, ref path_id)) = metrics_ctx {
-                    state_ref.lock().await.flush_path_window(path_id, Duration::from_millis(220));
+            _ = ticker.tick(), if metrics_ctx.is_some() || !idle_timeout.is_zero() => {
+                if let Some(ref ctx) = metrics_ctx {
+                    let mut s = ctx.state.lock().await;
+                    s.flush_path_window(&ctx.path_id, Duration::from_millis(220));
+                    if ctx.is_phone_path {
+                        let delta = live_phone_bytes.swap(0, Ordering::Relaxed);
+                        s.record_phone_bytes(delta);
+                    }
+                }
+                if !idle_timeout.is_zero() {
+                    let idle_ms = (relay_start.elapsed().as_millis() as u64)
+                        .saturating_sub(last_activity_rel_ms.load(Ordering::Relaxed));
+                    if Duration::from_millis(idle_ms) >= idle_timeout {
+                        debug!("Flow exceeded idle timeout {:?}; closing stalled relay cleanly", idle_timeout);
+                        remote_error.store(true, Ordering::Relaxed);
+                        if !tx_done {
+                            client_to_remote.abort();
+                        }
+                        if !rx_done {
+                            remote_to_client.abort();
+                        }
+                        break;
+                    }
                 }
             }
         }
     }
 
-    if let Some((state_ref, path_id)) = metrics_ctx {
-        state_ref.lock().await.end_path_relay(&path_id);
+    if let Some(ctx) = metrics_ctx {
+        let mut s = ctx.state.lock().await;
+        if ctx.is_phone_path {
+            let rem = live_phone_bytes.swap(0, Ordering::Relaxed);
+            s.record_phone_bytes(rem);
+        }
+        s.end_path_relay(&ctx.path_id);
     }
 
-    (final_tx, final_rx)
+    (final_tx, final_rx, remote_error.load(Ordering::Relaxed))
 }
 
 /// Active WAN Health Probing & Maintenance:
@@ -3367,5 +4091,333 @@ mod tests {
             "expected clean 5xx error response under Streaming when both paths dead, got: {resp:?}"
         );
         server.stop();
+    }
+
+    #[test]
+    fn r1_session_affinity_pins_same_domain_repins_on_dead_and_spreads_across_different_domains() {
+        assert_eq!(extract_registrable_domain("cdn1.video.example.com:443"), "example.com");
+        assert_eq!(extract_registrable_domain("netbanking.hdfcbank.co.in:443"), "hdfcbank.co.in");
+        assert_eq!(extract_registrable_domain("192.168.1.10:8080"), "192.168.1.10");
+
+        let mut s = ProxyState::new();
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let usb = test_path("wan-usb", "Ethernet 2", 30.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), usb.clone()];
+
+        // Warm up both paths so cold-start probe is already complete.
+        for _ in 0..3 {
+            s.record_throughput_sample("wan-wifi", 4_000_000, Duration::from_secs(1)); // 32 Mbps
+            s.record_throughput_sample("wan-usb", 2_000_000, Duration::from_secs(1));  // 16 Mbps
+        }
+
+        // First connection to *.example.com binds example.com to a path.
+        let (first, _) = s.select_path_for_target(&paths, None, Some("img1.example.com:443"));
+        // Even with load on that path and multiple subdomains, connections stay pinned within 5 min.
+        s.per_path_active.insert(first.path_id.clone(), 4);
+        for sub in ["api.example.com:443", "cdn2.example.com:443", "static.example.com:443"] {
+            let (next, _) = s.select_path_for_target(&paths, None, Some(sub));
+            assert_eq!(
+                next.path_id, first.path_id,
+                "same registrable domain ({sub}) must stick to pinned path"
+            );
+        }
+
+        // Different domains must still be able to use the OTHER healthy link when the first is loaded!
+        let mut seen_paths = std::collections::HashSet::new();
+        seen_paths.insert(first.path_id.clone());
+        for dom in ["alpha.com:443", "beta.org:443", "gamma.net:443", "delta.io:443"] {
+            let (pick, _) = s.select_path_for_target(&paths, None, Some(dom));
+            seen_paths.insert(pick.path_id);
+        }
+        assert_eq!(
+            seen_paths.len(),
+            2,
+            "affinity must never block different domains from using both healthy paths"
+        );
+
+        // If pinned path dies / leaves healthy pool, same domain re-pins cleanly to live path.
+        let live_only: Vec<WanPathRecord> = paths
+            .iter()
+            .filter(|p| p.path_id != first.path_id)
+            .cloned()
+            .collect();
+        let (repinned, _) = s.select_path_for_target(&live_only, None, Some("api.example.com:443"));
+        assert_ne!(repinned.path_id, first.path_id);
+
+        // Once old path recovers later, new pin remains active for example.com.
+        let (after_recovery, _) = s.select_path_for_target(&paths, None, Some("cdn9.example.com:443"));
+        assert_eq!(after_recovery.path_id, repinned.path_id);
+    }
+
+    #[test]
+    fn r1_never_worse_guard_pauses_on_slowdown_and_error_rate_and_auto_retries() {
+        let wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        let usb = test_path("wan-usb", "Ethernet 2", 40.0, PathHealth::Healthy, true);
+        let paths = vec![wifi.clone(), usb.clone()];
+
+        // 1. Error rate > 2% trips Never-Worse Guard and pauses Boost onto best single link.
+        let mut s = ProxyState::new();
+        s.record_throughput_sample("wan-wifi", 4_500_000, Duration::from_secs(1)); // 36 Mbps
+        s.record_throughput_sample("wan-usb", 1_500_000, Duration::from_secs(1));  // 12 Mbps
+        for _ in 0..9 {
+            s.record_flow_outcome(true);
+        }
+        assert!(!s.is_boost_paused_now());
+        s.record_flow_outcome(false); // 1 / 10 = 10% > 2%
+        assert!(s.is_boost_paused_now(), "10% failure rate must pause Boost");
+        for i in 0..10 {
+            let host = format!("site{i}.test:443");
+            let (sel, _) = s.select_path_for_target(&paths, None, Some(&host));
+            assert_eq!(sel.path_id, "wan-wifi", "paused Boost must route all flows to best single path");
+        }
+
+        // Once retry cooldown elapses, Boost automatically clears pause and resumes dual-path routing.
+        s.boost_paused_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!s.is_boost_paused_now(), "expired cooldown must re-enable Boost automatically");
+
+        // 2. Aggregate throughput worse than 95% of decayed best single peak trips "Boost paused: no gain right now".
+        let mut s2 = ProxyState::new();
+        for _ in 0..3 {
+            s2.record_throughput_sample("wan-wifi", 5_000_000, Duration::from_secs(1)); // 40 Mbps peak
+        }
+        s2.recent_combined_samples.clear();
+        // Combined window across both paths delivers only 24 + 8 = 32 Mbps (< 40 * 0.95 = 38 Mbps).
+        for _ in 0..3 {
+            s2.record_throughput_sample("wan-wifi", 3_000_000, Duration::from_secs(1));
+            s2.record_throughput_sample("wan-usb", 1_000_000, Duration::from_secs(1));
+        }
+        assert!(s2.is_boost_paused_now());
+        assert_eq!(
+            s2.boost_pause_reason.as_deref(),
+            Some("Boost paused: no gain right now")
+        );
+    }
+
+    #[tokio::test]
+    async fn r1_bypass_list_keeps_safe_sites_on_wifi_only() {
+        let mut wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        wifi.kind = network_core::InterfaceKind::Wifi;
+        let mut usb = test_path("wan-usb", "Ethernet 2", 40.0, PathHealth::Healthy, true);
+        usb.is_metered = true;
+        usb.interface_id = "Remote NDIS USB Tethering".into();
+
+        assert!(!is_phone_tethered_path(&wifi));
+        assert!(is_phone_tethered_path(&usb));
+        assert!(matches_bypass_domain("netbanking.hdfcbank.com:443", true, &[]));
+        assert!(matches_bypass_domain("accounts.google.com:443", true, &[]));
+        assert!(matches_bypass_domain("store.steampowered.com:443", true, &[]));
+        assert!(!matches_bypass_domain("speed.cloudflare.com:443", true, &[]));
+        assert!(matches_bypass_domain(
+            "portal.mycompany.internal:443",
+            false,
+            &["mycompany.internal".to_string()]
+        ));
+
+        let mut reg = WanPathRegistry::new();
+        reg.insert_path_record(wifi.clone());
+        reg.insert_path_record(usb.clone());
+        let registry = Arc::new(Mutex::new(reg));
+
+        let cfg = LocalProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            auto_discovery: false,
+            ..Default::default()
+        };
+        let server = LocalProxyServer::new(cfg, registry);
+
+        // Even with USB loaded with huge fake speed and Wi-Fi heavily loaded, safe sites must exclude USB.
+        server.seed_path_throughput_sample("wan-usb", 100_000_000.0).await;
+        server.seed_path_throughput_sample("wan-wifi", 10_000_000.0).await;
+
+        let filtered: Vec<WanPathRecord> = {
+            let r = server.registry.lock().await;
+            let s = server.state.lock().await;
+            let is_bypass = matches_bypass_domain(
+                "netbanking.hdfcbank.com:443",
+                s.reliability.safe_sites_wifi_only,
+                &s.reliability.custom_bypass_domains,
+            );
+            assert!(is_bypass);
+            r.list_paths()
+                .into_iter()
+                .filter(|p| !(is_phone_tethered_path(p) && is_bypass))
+                .collect()
+        };
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].path_id, "wan-wifi");
+
+        // Also test dispatch failure message when ONLY phone path exists for a safe site.
+        let mut phone_only_reg = WanPathRegistry::new();
+        phone_only_reg.insert_path_record(usb);
+        let phone_only_server = LocalProxyServer::new(LocalProxyConfig::default(), Arc::new(Mutex::new(phone_only_reg)));
+        let err = dispatch_outbound_connection(
+            999,
+            "HTTP CONNECT",
+            "netbanking.hdfcbank.com:443",
+            &phone_only_server.registry,
+            &phone_only_server.state,
+            Duration::from_secs(2),
+            None,
+            None,
+        )
+        .await
+        .expect_err("safe site must never use phone link when no Wi-Fi/wired path exists");
+        assert!(err.contains("Safe-site bypass"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn r1_phone_data_budget_warns_at_80_and_stops_phone_at_100() {
+        let mut wifi = test_path("wan-wifi", "Wi-Fi", 20.0, PathHealth::Healthy, true);
+        wifi.kind = network_core::InterfaceKind::Wifi;
+        let mut usb = test_path("wan-usb", "Ethernet 2", 40.0, PathHealth::Healthy, true);
+        usb.is_metered = true;
+
+        let mut reg = WanPathRegistry::new();
+        reg.insert_path_record(wifi);
+        reg.insert_path_record(usb);
+        let server = LocalProxyServer::new(
+            LocalProxyConfig {
+                auto_discovery: false,
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(reg)),
+        );
+
+        server
+            .set_reliability_settings(ReliabilitySettings {
+                phone_daily_limit_mib: 100,
+                ..Default::default()
+            })
+            .await;
+
+        // 80 MiB used out of 100 MiB -> warn at 80%, not blocked yet.
+        server
+            .seed_phone_data_usage(80 * 1_048_576, 80 * 1_048_576)
+            .await;
+        let t80 = server.snapshot_telemetry().await;
+        assert!(t80.phone_warn_80);
+        assert!(!t80.phone_blocked_100);
+        assert!((t80.phone_usage_pct - 80.0).abs() < 0.01);
+
+        // 100 MiB used out of 100 MiB -> blocked at 100%, only Wi-Fi stays eligible.
+        server
+            .seed_phone_data_usage(100 * 1_048_576, 100 * 1_048_576)
+            .await;
+        let t100 = server.snapshot_telemetry().await;
+        assert!(t100.phone_warn_80);
+        assert!(t100.phone_blocked_100);
+
+        // Dispatch check: only wan-wifi can be selected once phone_blocked_100 is true.
+        let mut s = server.state.lock().await;
+        let blocked = s.phone_usage_status().2;
+        assert!(blocked);
+        let paths = server.registry.lock().await.list_paths();
+        let allowed: Vec<WanPathRecord> = paths
+            .into_iter()
+            .filter(|p| !(is_phone_tethered_path(p) && blocked))
+            .collect();
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].path_id, "wan-wifi");
+        let (sel, _) = s.select_path_for_target(&allowed, None, Some("example.com:443"));
+        assert_eq!(sel.path_id, "wan-wifi");
+        drop(s);
+
+        // Reset clears counters cleanly.
+        server.reset_phone_data_usage(true, true).await;
+        let t_reset = server.snapshot_telemetry().await;
+        assert_eq!(t_reset.phone_daily_used_bytes, 0);
+        assert!(!t_reset.phone_warn_80);
+        assert!(!t_reset.phone_blocked_100);
+    }
+
+    #[tokio::test]
+    async fn r1_idle_timeout_allows_active_transfer_and_closes_stalled_connection() {
+        // Case A: Active transfer sending periodic chunks longer than idle_timeout succeeds without stalling.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = echo_listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if sock.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let proxy_state = Arc::new(Mutex::new(ProxyState::new()));
+
+        // Active stream: 5 chunks spaced 100ms apart (500ms total > 350ms idle timeout).
+        let client_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_listener.local_addr().unwrap();
+        let active_client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(client_addr).await.unwrap();
+            let mut total = 0usize;
+            for _ in 0..5 {
+                stream.write_all(b"chunk_data_123456").await.unwrap();
+                let mut rb = [0u8; 32];
+                let n = stream.read(&mut rb).await.unwrap();
+                total += n;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            total
+        });
+        let (proxy_client_a, _) = client_listener.accept().await.unwrap();
+        let remote_a = TcpStream::connect(echo_addr).await.unwrap();
+        let (tx_a, rx_a, err_a) = relay_bidirectional_data_with_metrics(
+            proxy_client_a,
+            remote_a,
+            Some(RelayMetricsContext {
+                state: Arc::clone(&proxy_state),
+                path_id: "wan-wifi".into(),
+                is_phone_path: false,
+                idle_timeout: Duration::from_millis(350),
+            }),
+        )
+        .await;
+        let client_total = active_client.await.unwrap();
+        assert_eq!(client_total, 85);
+        assert_eq!(tx_a, 85);
+        assert_eq!(rx_a, 85);
+        assert!(!err_a, "active streaming connection must not trip idle timeout");
+
+        // Case B: Completely silent connection is reaped right around idle_timeout (350ms).
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let _idle_client = tokio::spawn(async move {
+            let s = TcpStream::connect(stall_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(s);
+        });
+        let (proxy_client_b, _) = stall_listener.accept().await.unwrap();
+        let remote_b = TcpStream::connect(echo_addr).await.unwrap();
+        let start = Instant::now();
+        let (_, _, err_b) = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_bidirectional_data_with_metrics(
+                proxy_client_b,
+                remote_b,
+                Some(RelayMetricsContext {
+                    state: Arc::clone(&proxy_state),
+                    path_id: "wan-wifi".into(),
+                    is_phone_path: false,
+                    idle_timeout: Duration::from_millis(350),
+                }),
+            ),
+        )
+        .await
+        .expect("stalled relay must close promptly at idle_timeout");
+        assert!(err_b, "stalled connection closed by idle timeout must report remote_error=true");
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        server_task.abort();
     }
 }

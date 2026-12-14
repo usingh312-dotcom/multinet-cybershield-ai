@@ -1,19 +1,99 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getLocalProxyStatus,
+  getReliabilitySettings,
+  getSystemProxyStatus,
+  getTrafficHistory,
   getTrafficSnapshot,
   listNetworkInterfaces,
   startLocalProxy,
   stopLocalProxy,
   type BackendInterface,
+  type BackendTrafficSample,
   type BackendTrafficSnapshot,
   type LocalProxyTelemetry,
+  type ReliabilitySettings,
+  type SystemProxyStatus,
 } from "../api";
-import { summarizeSimpleConnections } from "../lib/connectionLabels";
+import {
+  FEATURE_DOWNLOAD_MANAGER,
+  buildHomeConnectionLinks,
+  isBoostTrafficRecent,
+  mergeSparklineSamples,
+  resolveHomeBoostStatus,
+  updateLastBoostTrafficAt,
+  type SparklinePoint,
+} from "../lib/homeStatus";
 import { cn } from "../lib/cn";
 import { useAppStore } from "../store/appStore";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
 import { useNativeRuntime } from "../store/systemStore";
+
+function formatMegabytes(mib: number): string {
+  if (mib >= 1024) {
+    return `${(mib / 1024).toFixed(1)} GB`;
+  }
+  return `${Math.round(mib)} MB`;
+}
+
+function SpeedSparkline({ points }: { points: SparklinePoint[] }) {
+  const width = 240;
+  const height = 40;
+  const padY = 4;
+  const maxMbps = Math.max(
+    1,
+    ...points.map((p) => p.mbps),
+  );
+  const minX = points[0]?.timestampMs ?? 0;
+  const spanX = Math.max(1, (points[points.length - 1]?.timestampMs ?? minX) - minX);
+
+  const coords = points.map((p, idx) => {
+    const x =
+      points.length === 1
+        ? width / 2
+        : ((p.timestampMs - minX) / spanX) * width;
+    const normalized = Math.max(0, Math.min(1, p.mbps / maxMbps));
+    const y = height - padY - normalized * (height - padY * 2);
+    return { x: Number.isFinite(x) ? x : idx * (width / Math.max(1, points.length - 1)), y };
+  });
+
+  const linePath = coords
+    .map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`)
+    .join(" ");
+  const areaPath = `${linePath} L${coords[coords.length - 1].x.toFixed(1)},${height} L${coords[0].x.toFixed(1)},${height} Z`;
+
+  return (
+    <div className="space-y-1">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        role="img"
+        aria-label="Live speed over the last 60 seconds"
+        className="h-10 w-full overflow-visible"
+      >
+        <defs>
+          <linearGradient id="homeSpeedSparkFill" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#2563EB" stopOpacity="0.24" />
+            <stop offset="100%" stopColor="#2563EB" stopOpacity="0.02" />
+          </linearGradient>
+        </defs>
+        <path d={areaPath} fill="url(#homeSpeedSparkFill)" />
+        <path
+          d={linePath}
+          fill="none"
+          stroke="#2563EB"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+      <div className="flex items-center justify-between text-xs text-slate-500 tabular-nums">
+        <span>Last 60 seconds</span>
+        <span>Peak {maxMbps.toFixed(1)} Mbps</span>
+      </div>
+    </div>
+  );
+}
 
 export default function HomePage() {
   const { isTauri: nativeRuntime } = useNativeRuntime();
@@ -23,34 +103,87 @@ export default function HomePage() {
   const [interfaces, setInterfaces] = useState<BackendInterface[]>([]);
   const [proxyStatus, setProxyStatus] = useState<LocalProxyTelemetry | null>(null);
   const [snapshot, setSnapshot] = useState<BackendTrafficSnapshot | null>(null);
+  const [backendHistory, setBackendHistory] = useState<BackendTrafficSample[]>([]);
+  const [liveSparkPoints, setLiveSparkPoints] = useState<SparklinePoint[]>([]);
+  const [systemProxyStatus, setSystemProxyStatus] = useState<SystemProxyStatus | null>(null);
+  const [reliability, setReliability] = useState<ReliabilitySettings | null>(null);
+  const [initialLoading, setInitialLoading] = useState<boolean>(nativeRuntime);
+  const [lastBoostTrafficAtMs, setLastBoostTrafficAtMs] = useState<number | null>(null);
   const [toggling, setToggling] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const prevProxyRef = useRef<LocalProxyTelemetry | null>(null);
+  const lastBoostTrafficAtRef = useRef<number | null>(null);
+
   const refreshHome = useCallback(async () => {
-    if (!nativeRuntime) return;
-    const [ifRes, proxyRes, snapRes] = await Promise.allSettled([
+    if (!nativeRuntime) {
+      setInitialLoading(false);
+      return;
+    }
+
+    const nowMs = Date.now();
+    const [ifRes, proxyRes, snapRes, histRes, sysRes, relRes] = await Promise.allSettled([
       listNetworkInterfaces(),
       getLocalProxyStatus(),
       getTrafficSnapshot(),
+      getTrafficHistory(null, 60),
+      getSystemProxyStatus(),
+      getReliabilitySettings(),
     ]);
 
-    if (ifRes.status === "fulfilled") {
+    if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
       setInterfaces(ifRes.value);
     }
+
     if (proxyRes.status === "fulfilled") {
-      setProxyStatus(proxyRes.value);
-      syncUsageProfile(proxyRes.value.usageProfile);
+      const nextProxy = proxyRes.value ?? null;
+      const nextTrafficTs = updateLastBoostTrafficAt(
+        prevProxyRef.current,
+        nextProxy,
+        nowMs,
+        lastBoostTrafficAtRef.current,
+      );
+      prevProxyRef.current = nextProxy;
+      lastBoostTrafficAtRef.current = nextTrafficTs;
+      setLastBoostTrafficAtMs(nextTrafficTs);
+      setProxyStatus(nextProxy);
+      if (nextProxy) {
+        syncUsageProfile(nextProxy.usageProfile);
+      }
       setErrorMsg(null);
     } else {
       setErrorMsg(
         proxyRes.reason instanceof Error
           ? proxyRes.reason.message
-          : "Could not check Boost status."
+          : "Could not check Boost status.",
       );
     }
-    if (snapRes.status === "fulfilled") {
-      setSnapshot(snapRes.value);
+
+    if (snapRes.status === "fulfilled" && snapRes.value) {
+      const snap = snapRes.value;
+      setSnapshot(snap);
+      if (snap.physicalRxBps !== null || snap.physicalTxBps !== null) {
+        const mbps = ((snap.physicalRxBps ?? 0) + (snap.physicalTxBps ?? 0)) / 1_000_000;
+        setLiveSparkPoints((prev) => [
+          ...prev.filter((p) => nowMs - p.timestampMs <= 60_000),
+          { timestampMs: nowMs, mbps },
+        ].slice(-60));
+      }
     }
+
+    if (histRes.status === "fulfilled" && Array.isArray(histRes.value)) {
+      setBackendHistory(histRes.value);
+    }
+
+    if (sysRes.status === "fulfilled" && sysRes.value) {
+      setSystemProxyStatus(sysRes.value);
+    }
+
+    if (relRes.status === "fulfilled" && relRes.value) {
+      setReliability(relRes.value);
+    }
+
+    setInitialLoading(false);
   }, [nativeRuntime, syncUsageProfile]);
 
   useEffect(() => {
@@ -62,43 +195,62 @@ export default function HomePage() {
     return () => window.clearInterval(id);
   }, [nativeRuntime, refreshHome]);
 
-  const summary = summarizeSimpleConnections(interfaces);
+  const linkViews = buildHomeConnectionLinks(interfaces, nativeRuntime ? snapshot : null);
+  const wifiLink = linkViews[0];
+  const phoneLink = linkViews[1];
+  const connectedLinksCount = linkViews.filter((l) => l.connected).length;
+  const hasTwoLinks = connectedLinksCount >= 2;
   const isRunning = Boolean(proxyStatus?.isRunning);
-  const hasTwoLinks = summary.connectedCount >= 2;
-  const isBoosted = hasTwoLinks && isRunning;
+
+  const nowMs = Date.now();
+  const hasRecentBoostTraffic = isBoostTrafficRecent(
+    lastBoostTrafficAtMs,
+    nowMs,
+    proxyStatus?.activeFlowsCount ?? 0,
+  );
+
+  const statusVisual = resolveHomeBoostStatus({
+    errorMsg,
+    hasTwoLinks,
+    isRunning,
+    hasRecentBoostTraffic,
+    wifiBps: wifiLink.liveBps,
+    secondLinkBps: phoneLink.liveBps,
+    systemProxyApplied: systemProxyStatus ? systemProxyStatus.applied : null,
+  });
 
   const liveSpeedMbps =
     nativeRuntime && snapshot && (snapshot.physicalRxBps !== null || snapshot.physicalTxBps !== null)
       ? (((snapshot.physicalRxBps ?? 0) + (snapshot.physicalTxBps ?? 0)) / 1_000_000).toFixed(1)
       : null;
 
-  const statusVisual = errorMsg
-    ? {
-        cardClass: "border-red-200 bg-red-50/90 text-slate-900",
-        pillClass: "bg-red-100 text-red-700",
-        pillText: "Needs attention",
-        headline: errorMsg,
-      }
-    : isBoosted
-      ? {
-          cardClass: "border-emerald-200 bg-emerald-50/90 text-slate-900",
-          pillClass: "bg-emerald-600 text-white",
-          pillText: "Boost ON",
-          headline: "Your internet is boosted",
-        }
-      : hasTwoLinks
-        ? {
-            cardClass: "border-blue-200 bg-blue-50/90 text-slate-900",
-            pillClass: "bg-blue-600 text-white",
-            pillText: "Ready",
-            headline: "Ready. Turn on Boost to use both connections",
-          }
-        : {
-            cardClass: "border-slate-200 bg-slate-100/90 text-slate-900",
-            pillClass: "bg-slate-200 text-slate-700",
-            pillText: "Waiting for 2nd network",
-            headline: "Connect a second network (like phone USB tethering) to boost your internet",
-          };
+  const sparklinePoints = nativeRuntime
+    ? mergeSparklineSamples(backendHistory, liveSparkPoints, nowMs)
+    : [];
+
+  const perLinkSplitItems = linkViews
+    .filter((link) => link.connected && link.liveMbpsText !== null)
+    .map((link) => `${link.label} ${link.liveMbpsText}`);
+  const perLinkSplitText = perLinkSplitItems.length > 0 ? perLinkSplitItems.join(" · ") : null;
+
+  const phoneDailyLimitMib = reliability?.phoneDailyLimitMib ?? 0;
+  const phoneDailyUsedBytes = proxyStatus?.phoneDailyUsedBytes;
+  const showPhoneDataCard =
+    nativeRuntime &&
+    reliability !== null &&
+    phoneDailyLimitMib > 0 &&
+    typeof phoneDailyUsedBytes === "number";
+  const showSetLimitLink =
+    nativeRuntime &&
+    reliability !== null &&
+    phoneDailyLimitMib <= 0;
+
+  const phoneDailyUsedMib =
+    typeof phoneDailyUsedBytes === "number" ? phoneDailyUsedBytes / 1_048_576 : 0;
+  const phoneDailyPct =
+    phoneDailyLimitMib > 0
+      ? Math.min(100, Math.max(0, Math.round((phoneDailyUsedMib / phoneDailyLimitMib) * 100)))
+      : 0;
 
   const handleToggleBoost = async () => {
     if (!nativeRuntime || toggling) return;
@@ -107,13 +259,19 @@ export default function HomePage() {
     try {
       if (isRunning) {
         await stopLocalProxy();
+        prevProxyRef.current = null;
+        lastBoostTrafficAtRef.current = null;
+        setLastBoostTrafficAtMs(null);
       } else {
         await startLocalProxy();
+        prevProxyRef.current = null;
+        lastBoostTrafficAtRef.current = null;
+        setLastBoostTrafficAtMs(null);
       }
       await refreshHome();
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : "Could not change Boost state."
+        err instanceof Error ? err.message : "Could not change Boost state.",
       );
     } finally {
       setToggling(false);
@@ -121,134 +279,404 @@ export default function HomePage() {
   };
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 p-6 md:p-8 text-base text-slate-800">
+    <div className="mx-auto w-full max-w-[1200px] space-y-5 p-5 md:px-7 md:py-5 text-base text-slate-800">
       {/* Main Status Card */}
       <section
         aria-label="Boost status"
         className={cn(
-          "rounded-3xl border p-6 md:p-8 shadow-sm transition-colors",
-          statusVisual.cardClass
+          "rounded-3xl border p-5 md:px-7 md:py-5 shadow-sm transition-colors",
+          initialLoading ? "border-slate-200 bg-white" : statusVisual.cardClass,
         )}
       >
-        <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
-          <div className="space-y-3">
-            <span
-              className={cn(
-                "inline-flex items-center rounded-full px-3 py-1 text-sm font-semibold",
-                statusVisual.pillClass
+        {initialLoading ? (
+          <div className="flex animate-pulse flex-col gap-5 md:flex-row md:items-center md:justify-between">
+            <div className="space-y-3">
+              <div className="h-6 w-28 rounded-full bg-slate-200" />
+              <div className="h-8 w-80 max-w-full rounded-lg bg-slate-200" />
+              <div className="h-4 w-64 max-w-full rounded bg-slate-100" />
+            </div>
+            <div className="flex flex-col items-end gap-3">
+              <div className="h-14 w-[210px] rounded-2xl bg-slate-200" />
+              <div className="h-4 w-24 rounded bg-slate-100" />
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-6 md:flex-row md:items-center md:justify-between">
+            <div className="space-y-3">
+              <span
+                className={cn(
+                  "inline-flex items-center rounded-full px-3 py-1 text-sm font-semibold",
+                  statusVisual.pillClass,
+                )}
+              >
+                {statusVisual.pillText}
+              </span>
+              <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+                {statusVisual.headline}
+              </h1>
+              {statusVisual.showSystemProxyHint && (
+                <p className="text-sm font-medium text-blue-800">
+                  Turn on &apos;Apply to my PC&apos; in Boost to send apps through Boost
+                </p>
               )}
-            >
-              {statusVisual.pillText}
-            </span>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-              {statusVisual.headline}
-            </h1>
-            {isRunning && proxyStatus?.boostPaused && (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
-                {proxyStatus.boostPauseReason ?? "Boost paused: no gain right now"}
-                {proxyStatus.boostPauseRetryInSecs ? ` · Retrying automatically in ${proxyStatus.boostPauseRetryInSecs}s` : ""}
+              {isRunning && proxyStatus?.boostPaused && (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
+                  {proxyStatus.boostPauseReason ?? "Boost paused: no gain right now"}
+                  {proxyStatus.boostPauseRetryInSecs
+                    ? ` · Retrying automatically in ${proxyStatus.boostPauseRetryInSecs}s`
+                    : ""}
+                </div>
+              )}
+              {proxyStatus?.phoneBlocked100 ? (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
+                  Phone data limit reached (100%). Using Wi-Fi only to protect your phone plan.
+                </div>
+              ) : proxyStatus?.phoneWarn80 ? (
+                <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+                  Phone data usage is at {Math.round(proxyStatus.phoneUsagePct ?? 80)}% of your limit.
+                </div>
+              ) : null}
+              {!nativeRuntime && (
+                <p className="text-base text-slate-600">
+                  Open the desktop app to connect your networks and turn on Boost.
+                </p>
+              )}
+            </div>
+
+            <div className="flex shrink-0 flex-col items-stretch gap-3 sm:items-end">
+              <button
+                type="button"
+                disabled={!nativeRuntime || toggling || (!isRunning && !hasTwoLinks)}
+                onClick={() => void handleToggleBoost()}
+                className={cn(
+                  "min-w-[210px] rounded-2xl px-7 py-4 text-lg font-semibold shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55",
+                  isRunning
+                    ? "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50"
+                    : "bg-blue-600 bg-gradient-to-r from-blue-600 to-sky-500 text-white hover:bg-blue-700",
+                )}
+              >
+                {toggling
+                  ? isRunning
+                    ? "Turning Boost OFF…"
+                    : "Turning Boost ON…"
+                  : isRunning
+                    ? "Turn Boost OFF"
+                    : "Turn Boost ON"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActive("boost")}
+                className="text-sm font-medium text-blue-700 underline-offset-4 hover:underline"
+              >
+                Test my speed
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Top Row: 3 Equal-Height Cards */}
+      <section
+        aria-label="Overview cards"
+        className="grid grid-cols-1 gap-5 sm:grid-cols-2 min-[1000px]:grid-cols-3"
+      >
+        {/* Card 1: Connections */}
+        <div className="flex min-h-[212px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+                Connections
+              </h2>
+              {!initialLoading && nativeRuntime && (
+                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 tabular-nums">
+                  {connectedLinksCount} of 2 ready
+                </span>
+              )}
+            </div>
+
+            {initialLoading ? (
+              <div className="mt-5 animate-pulse space-y-4">
+                <div className="space-y-2">
+                  <div className="h-5 w-44 rounded bg-slate-200" />
+                  <div className="h-1.5 w-full rounded-full bg-slate-100" />
+                </div>
+                <div className="space-y-2">
+                  <div className="h-5 w-48 rounded bg-slate-200" />
+                  <div className="h-1.5 w-full rounded-full bg-slate-100" />
+                </div>
               </div>
+            ) : (
+              <ul className="mt-4 space-y-3.5">
+                {linkViews.map((item) => (
+                  <li key={item.id} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-sm font-semibold text-slate-900">
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "h-2.5 w-2.5 shrink-0 rounded-full",
+                            item.connected ? "bg-emerald-500" : "bg-slate-300",
+                          )}
+                        />
+                        <span className="truncate">{item.statusText}</span>
+                      </span>
+                      {item.liveMbpsText !== null && (
+                        <span className="shrink-0 whitespace-nowrap text-sm font-semibold text-slate-700 tabular-nums">
+                          {item.liveMbpsText}
+                        </span>
+                      )}
+                    </div>
+                    {item.usageSharePct !== null && (
+                      <div
+                        aria-hidden="true"
+                        className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
+                      >
+                        <div
+                          className="h-full rounded-full bg-blue-500 transition-[width] duration-300"
+                          style={{ width: `${item.usageSharePct}%` }}
+                        />
+                      </div>
+                    )}
+                    {item.helperText && (
+                      <p className="pl-5 text-xs leading-relaxed text-slate-500">
+                        {item.helperText}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
             )}
-            {proxyStatus?.phoneBlocked100 ? (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm font-medium text-amber-900">
-                Phone data limit reached (100%). Using Wi-Fi only to protect your phone plan.
+          </div>
+
+          <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            {hasTwoLinks
+              ? "Both connections can share downloads when Boost is on."
+              : "Connect Wi-Fi and Phone (USB) together to combine speeds."}
+          </p>
+        </div>
+
+        {/* Card 2: Speed now */}
+        <div className="flex min-h-[212px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div>
+            <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+              Speed now
+            </h2>
+
+            {initialLoading ? (
+              <div className="mt-5 animate-pulse space-y-3">
+                <div className="h-9 w-32 rounded-lg bg-slate-200" />
+                <div className="h-4 w-48 rounded bg-slate-100" />
+                <div className="mt-4 h-10 w-full rounded bg-slate-100" />
               </div>
-            ) : proxyStatus?.phoneWarn80 ? (
-              <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
-                Phone data usage is at {Math.round(proxyStatus.phoneUsagePct ?? 80)}% of your limit.
-              </div>
-            ) : null}
-            {!nativeRuntime && (
-              <p className="text-base text-slate-600">
-                Open the desktop app to connect your networks and turn on Boost.
+            ) : (
+              <>
+                <div className="mt-4 flex items-baseline gap-2">
+                  <span className="text-3xl font-bold tabular-nums text-slate-900">
+                    {liveSpeedMbps ?? "—"}
+                  </span>
+                  <span className="text-base font-medium text-slate-500">Mbps</span>
+                </div>
+                {perLinkSplitText && (
+                  <p className="mt-1.5 text-xs font-medium text-slate-600 tabular-nums">
+                    {perLinkSplitText}
+                  </p>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="mt-4 min-h-[48px] flex flex-col justify-end">
+            {initialLoading ? (
+              <div className="h-3 w-36 animate-pulse rounded bg-slate-100" />
+            ) : sparklinePoints.length >= 2 ? (
+              <SpeedSparkline points={sparklinePoints} />
+            ) : (
+              <p className="border-t border-slate-100 pt-3 text-xs text-slate-500">
+                {liveSpeedMbps !== null
+                  ? "Live activity across your active connections."
+                  : "Live speed appears when the desktop app is active."}
               </p>
             )}
           </div>
+        </div>
 
-          <div className="flex shrink-0 flex-col items-stretch gap-3 sm:items-end">
-            <button
-              type="button"
-              disabled={!nativeRuntime || toggling || (!isRunning && !hasTwoLinks)}
-              onClick={() => void handleToggleBoost()}
-              className={cn(
-                "min-w-[210px] rounded-2xl px-7 py-4 text-lg font-semibold shadow-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55",
-                isRunning
-                  ? "border border-slate-300 bg-white text-slate-900 hover:bg-slate-50"
-                  : "bg-blue-600 bg-gradient-to-r from-blue-600 to-sky-500 text-white hover:bg-blue-700"
-              )}
-            >
-              {toggling
-                ? isRunning
-                  ? "Turning Boost OFF…"
-                  : "Turning Boost ON…"
-                : isRunning
-                  ? "Turn Boost OFF"
-                  : "Turn Boost ON"}
-            </button>
+        {/* Card 3: Protection */}
+        <div className="flex min-h-[212px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:col-span-2 min-[1000px]:col-span-1">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+                Protection
+              </h2>
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                Coming soon
+              </span>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => setActive("boost")}
-              className="text-sm font-medium text-blue-700 underline-offset-4 hover:underline"
-            >
-              Test my speed
-            </button>
+            <ul className="mt-4 space-y-2.5 text-sm">
+              {["DNS protection", "Phishing protection", "Firewall"].map((feature) => (
+                <li
+                  key={feature}
+                  className="flex items-center justify-between rounded-xl border border-slate-100 bg-slate-50/80 px-3 py-2 text-slate-700"
+                >
+                  <span className="flex items-center gap-2 font-medium">
+                    <span
+                      aria-hidden="true"
+                      className="h-2 w-2 shrink-0 rounded-full bg-slate-300"
+                    />
+                    {feature}
+                  </span>
+                  <span className="text-xs text-slate-500">Coming soon</span>
+                </li>
+              ))}
+            </ul>
           </div>
+
+          <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            Extra safety tools are not active in this build yet.
+          </p>
         </div>
       </section>
 
-      {/* Three Simple Summary Cards */}
-      <section aria-label="Overview cards" className="grid grid-cols-1 gap-5 md:grid-cols-3">
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-            Connections
-          </h2>
-          <ul className="mt-4 space-y-2.5 text-base font-medium text-slate-900">
-            {summary.items.map((item) => (
-              <li key={item.id} className="flex items-center gap-2.5">
-                <span
-                  aria-hidden="true"
+      {/* Bottom Row: Phone data today, Downloads (flag/coming soon), Quick actions */}
+      <section
+        aria-label="Daily tools and usage"
+        className={cn(
+          "grid grid-cols-1 gap-5",
+          showPhoneDataCard
+            ? "sm:grid-cols-2 min-[1000px]:grid-cols-3"
+            : "md:grid-cols-2",
+        )}
+      >
+        {showPhoneDataCard && (
+          <div className="flex min-h-[156px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+                  Phone data today
+                </h2>
+                <span className="text-xs font-semibold text-slate-600 tabular-nums">
+                  {phoneDailyPct}%
+                </span>
+              </div>
+
+              <div className="mt-3 flex items-baseline gap-1.5 text-slate-900 tabular-nums">
+                <span className="text-2xl font-bold">
+                  {formatMegabytes(phoneDailyUsedMib)}
+                </span>
+                <span className="text-sm text-slate-500">
+                  / {formatMegabytes(phoneDailyLimitMib)}
+                </span>
+              </div>
+
+              <div
+                aria-hidden="true"
+                className="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100"
+              >
+                <div
                   className={cn(
-                    "h-2.5 w-2.5 shrink-0 rounded-full",
-                    item.connected ? "bg-emerald-500" : "bg-slate-300"
+                    "h-full rounded-full transition-[width] duration-300",
+                    phoneDailyPct >= 80 ? "bg-amber-500" : "bg-emerald-500",
                   )}
+                  style={{ width: `${phoneDailyPct}%` }}
                 />
-                <span>{item.statusText}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
+              </div>
+            </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-            Speed now
-          </h2>
-          <div className="mt-4 flex items-baseline gap-2">
-            <span className="text-3xl font-bold tabular-nums text-slate-900">
-              {liveSpeedMbps ?? "—"}
-            </span>
-            <span className="text-base font-medium text-slate-500">Mbps</span>
+            <div className="mt-4 flex items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+              <span>Stops phone use at 100%</span>
+              <button
+                type="button"
+                onClick={() => setActive("settings")}
+                className="font-semibold text-blue-700 hover:underline"
+              >
+                Adjust limit
+              </button>
+            </div>
           </div>
-          <p className="mt-2 text-sm text-slate-500">
-            {liveSpeedMbps !== null
-              ? "Live activity across your active connections."
-              : "Live speed appears when the desktop app is active."}
+        )}
+
+        {/* Downloads Card (Feature-flagged) */}
+        <div className="flex min-h-[156px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
+                Downloads
+              </h2>
+              {!FEATURE_DOWNLOAD_MANAGER && (
+                <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                  Coming soon
+                </span>
+              )}
+            </div>
+
+            {FEATURE_DOWNLOAD_MANAGER ? (
+              <p className="mt-3 text-sm text-slate-600">
+                Download acceleration is enabled.
+              </p>
+            ) : (
+              <>
+                <p className="mt-3 text-base font-medium text-slate-800">
+                  Built-in download queue is coming soon
+                </p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Pause, resume, and split large downloads cleanly across your links.
+                </p>
+              </>
+            )}
+          </div>
+
+          <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            Not active yet · your browser and download apps work normally with Boost
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-          <div className="flex items-center justify-between gap-2">
+        {/* Quick Actions Card */}
+        <div className="flex min-h-[156px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <div>
             <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
-              Protection
+              Quick actions
             </h2>
-            <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-              Coming soon
-            </span>
+            <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <button
+                type="button"
+                onClick={() => setActive("boost")}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left transition hover:border-blue-300 hover:bg-blue-50/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                <div className="text-sm font-semibold text-slate-900">Test my speed</div>
+                <div className="text-xs text-slate-500">Compare single vs. Boost</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActive("boost")}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left transition hover:border-blue-300 hover:bg-blue-50/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                <div className="text-sm font-semibold text-slate-900">Open Boost settings</div>
+                <div className="text-xs text-slate-500">Downloads, Video &amp; PC</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActive("settings")}
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left transition hover:border-blue-300 hover:bg-blue-50/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                <div className="text-sm font-semibold text-slate-900">Open Settings</div>
+                <div className="text-xs text-slate-500">Startup &amp; phone limits</div>
+              </button>
+            </div>
           </div>
-          <p className="mt-4 text-base font-medium text-slate-700">Coming soon</p>
-          <p className="mt-1 text-sm text-slate-500">
-            Extra safety tools are being built and are not active yet.
-          </p>
+
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            <span>{showSetLimitLink ? "No daily phone data limit is set." : "Shortcuts for common tasks"}</span>
+            {showSetLimitLink && (
+              <button
+                type="button"
+                onClick={() => setActive("settings")}
+                className="font-semibold text-blue-700 hover:underline"
+              >
+                Set a limit
+              </button>
+            )}
+          </div>
         </div>
       </section>
     </div>

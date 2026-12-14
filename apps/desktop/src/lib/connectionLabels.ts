@@ -14,7 +14,7 @@ export type SimpleConnectionSummary = {
   items: SimpleConnectionItem[];
 };
 
-function isPhysicalAdapterCandidate(iface: BackendInterface): boolean {
+export function isPhysicalAdapterCandidate(iface: BackendInterface): boolean {
   const kind = (iface.kind || "").toLowerCase();
   const desc = (iface.description || "").toLowerCase();
   const name = (iface.name || "").toLowerCase();
@@ -34,20 +34,20 @@ function isPhysicalAdapterCandidate(iface: BackendInterface): boolean {
   );
 }
 
-function hasUsableIpv4(iface: BackendInterface): boolean {
+export function hasUsableIpv4(iface: BackendInterface): boolean {
   return iface.ipv4Addresses.some(
     (ip) => Boolean(ip) && !ip.startsWith("127.") && !ip.startsWith("169.254.")
   );
 }
 
-function isWifiAdapter(iface: BackendInterface): boolean {
+export function isWifiAdapter(iface: BackendInterface): boolean {
   const kind = (iface.kind || "").toLowerCase();
   const name = (iface.name || "").toLowerCase();
   const desc = (iface.description || "").toLowerCase();
   return kind === "wifi" || name.includes("wi-fi") || name.includes("wlan") || desc.includes("wireless");
 }
 
-function isPhoneUsbAdapter(iface: BackendInterface): boolean {
+export function isPhoneUsbAdapter(iface: BackendInterface): boolean {
   const name = (iface.name || "").toLowerCase();
   const desc = (iface.description || "").toLowerCase();
   return (

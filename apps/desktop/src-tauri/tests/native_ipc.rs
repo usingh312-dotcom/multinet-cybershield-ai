@@ -11,6 +11,7 @@
 
 use multinet_cybershield_ai_desktop::db::{self, DatabaseState};
 use multinet_cybershield_ai_desktop::diagnostics::DiagnosticsState;
+use multinet_cybershield_ai_desktop::downloads::DownloadState;
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::sync::Arc;
@@ -41,6 +42,7 @@ fn build_test_app() -> (
         tauri::async_runtime::block_on(db::initialize_database(&data_path)).expect("database");
     app.manage(database_state);
     app.manage(Arc::new(DiagnosticsState::new()));
+    app.manage(DownloadState::new(data_path));
 
     let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
@@ -99,8 +101,8 @@ fn database_status_command_reports_applied_migrations() {
     let (_app, webview) = build_test_app();
     let response = invoke_ok(&webview, "get_database_status", json!({}));
 
-    assert_eq!(response["migrations_applied"], 4);
-    assert_eq!(response["latest_version"], 4);
+    assert_eq!(response["migrations_applied"], 5);
+    assert_eq!(response["latest_version"], 5);
     assert_eq!(response["foreign_keys_enabled"], true);
     assert!(
         response["db_file"]
@@ -855,4 +857,67 @@ fn reliability_settings_and_phone_data_budget_ipc_persist_cleanly() {
     );
     assert_eq!(reset["dailyBytes"], 0);
     assert_eq!(reset["monthlyBytes"], 0);
+}
+
+#[test]
+fn download_manager_ipc_commands_enforce_security_and_persist_settings() {
+    let (_app, webview) = build_test_app();
+
+    let summary = invoke_ok(&webview, "get_download_summary", json!({}));
+    assert_eq!(summary["activeCount"], 0);
+    assert_eq!(summary["completedCount"], 0);
+
+    let list = invoke_ok(&webview, "list_downloads", json!({ "filter": null }));
+    assert_eq!(list, json!([]));
+
+    let initial_settings = invoke_ok(&webview, "get_download_settings", json!({}));
+    assert_eq!(initial_settings["defaultConnectionsPerLink"], 4);
+    assert_eq!(initial_settings["segmentSizeBytes"], 4 * 1024 * 1024);
+    assert_eq!(initial_settings["phoneOver1gbConfirm"], true);
+
+    let updated = invoke_ok(
+        &webview,
+        "update_download_settings",
+        json!({
+            "settings": {
+                "defaultConnectionsPerLink": 16,
+                "maxConcurrentDownloads": 9,
+                "segmentSizeBytes": 64 * 1024 * 1024,
+                "defaultLinkPolicy": "max_speed",
+                "speedLimitBps": 2097152,
+                "phoneOver1gbConfirm": false
+            }
+        }),
+    );
+    assert_eq!(updated["defaultConnectionsPerLink"], 8);
+    assert_eq!(updated["maxConcurrentDownloads"], 5);
+    assert_eq!(updated["segmentSizeBytes"], 16 * 1024 * 1024);
+    assert_eq!(updated["defaultLinkPolicy"], "max_speed");
+    assert_eq!(updated["speedLimitBps"], 2097152);
+    assert_eq!(updated["phoneOver1gbConfirm"], false);
+
+    // SSRF & unsafe schemes rejected cleanly over real Tauri IPC
+    for blocked in [
+        "file:///C:/Windows/win.ini",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:9999/test.bin",
+    ] {
+        let err = invoke(&webview, "probe_download_url", json!({ "url": blocked }))
+            .expect_err("unsafe URL must fail IPC probe");
+        assert!(
+            err.to_string().contains("blocked_url"),
+            "expected blocked_url error for {blocked}, got: {err}"
+        );
+    }
+
+    let missing_err = invoke(
+        &webview,
+        "pause_download",
+        json!({ "downloadId": "missing-id" }),
+    )
+    .expect_err("missing download should return not_found");
+    assert!(missing_err.to_string().contains("not_found"));
+
+    let cleared = invoke_ok(&webview, "clear_completed_downloads", json!({}));
+    assert_eq!(cleared, json!(0));
 }

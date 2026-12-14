@@ -7,6 +7,7 @@
 
 pub mod db;
 pub mod diagnostics;
+pub mod downloads;
 pub mod os_settings;
 
 use db::{DatabaseState, SqliteAuditSink};
@@ -237,7 +238,27 @@ pub fn build_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         diagnostics::set_user_preferences,
         diagnostics::test_wan_paths,
         diagnostics::run_mode_a_comparison_test,
-        diagnostics::run_mode_a_sustained_test
+        diagnostics::run_mode_a_sustained_test,
+        downloads::probe_download_url,
+        downloads::add_download,
+        downloads::list_downloads,
+        downloads::get_download_detail,
+        downloads::get_download_summary,
+        downloads::pause_download,
+        downloads::resume_download,
+        downloads::cancel_download,
+        downloads::retry_download,
+        downloads::remove_download_record,
+        downloads::pause_all_downloads,
+        downloads::resume_all_downloads,
+        downloads::clear_completed_downloads,
+        downloads::set_download_speed_limit,
+        downloads::set_download_link_policy,
+        downloads::get_download_settings,
+        downloads::update_download_settings,
+        downloads::verify_download_checksum,
+        downloads::open_download_folder,
+        downloads::open_download_file
     ])
 }
 
@@ -287,9 +308,19 @@ pub fn run() {
                 let _ = diagnostics::try_auto_start_proxy(&diag_proxy, 10808).await;
             });
 
+            let download_state = downloads::DownloadState::new(data_dir.clone());
             app.manage(SecurityState { policy });
             app.manage(database_state);
             app.manage(diagnostics);
+            app.manage(download_state);
+            // Warm up DownloadManager recovery/queue right after startup.
+            let app_for_dl = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let db_st = app_for_dl.state::<db::DatabaseState>();
+                let diag_st = app_for_dl.state::<Arc<diagnostics::DiagnosticsState>>();
+                let dl_st = app_for_dl.state::<downloads::DownloadState>();
+                let _ = dl_st.get_or_init(&app_for_dl, &db_st, &diag_st).await;
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

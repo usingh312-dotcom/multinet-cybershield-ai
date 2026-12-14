@@ -36,6 +36,10 @@ fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
 }
 
+pub fn now_rfc3339_pub() -> String {
+    now_rfc3339()
+}
+
 fn kind_label(interface: Option<&NetworkInterface>, if_type: u32) -> String {
     let kind = interface
         .map(|i| i.kind)
@@ -184,6 +188,7 @@ pub struct DiagnosticsState {
     active_usage_profile: Mutex<bonding_engine::UsageProfile>,
     reliability_settings: Mutex<bonding_engine::ReliabilitySettings>,
     phone_usage: Mutex<PersistedPhoneUsage>,
+    phone_usage_reset_gen: std::sync::atomic::AtomicU64,
 }
 
 impl DiagnosticsState {
@@ -199,6 +204,7 @@ impl DiagnosticsState {
             active_usage_profile: Mutex::new(bonding_engine::UsageProfile::Download),
             reliability_settings: Mutex::new(bonding_engine::ReliabilitySettings::default()),
             phone_usage: Mutex::new(PersistedPhoneUsage::default()),
+            phone_usage_reset_gen: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -234,6 +240,14 @@ impl DiagnosticsState {
 
     pub fn set_cached_phone_usage(&self, next: PersistedPhoneUsage) {
         *lock(&self.phone_usage) = next;
+    }
+
+    pub fn phone_usage_reset_generation(&self) -> u64 {
+        self.phone_usage_reset_gen.load(Ordering::Acquire)
+    }
+
+    pub fn bump_phone_usage_reset_generation(&self) {
+        self.phone_usage_reset_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Number of speed-test runs currently tracked in memory.
@@ -2079,6 +2093,7 @@ pub async fn load_persisted_reliability_state(
         usage.monthly_bytes = 0;
     }
     state.set_cached_phone_usage(usage.clone());
+    state.bump_phone_usage_reset_generation();
 
     let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
     if let Some(server) = maybe_server {
@@ -2591,6 +2606,7 @@ pub async fn reset_phone_data_usage(
         usage.monthly_bytes = 0;
     }
     state.set_cached_phone_usage(usage.clone());
+    state.bump_phone_usage_reset_generation();
     let json = serde_json::to_string(&usage)
         .map_err(|e| IpcError::internal(format!("failed to serialize phone usage: {e}")))?;
     crate::db::set_app_setting(&pool, PHONE_USAGE_SETTING_KEY, &json, &now_rfc3339())

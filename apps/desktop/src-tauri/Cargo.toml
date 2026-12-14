@@ -47,6 +47,7 @@ ai-orchestrator.workspace = true
 tokio.workspace = true
 security-policy.workspace = true
 bonding-engine.workspace = true
+download-manager.workspace = true
 peer-share = { path = "../../../crates/peer-share" }
 windows-sys = { workspace = true }
 

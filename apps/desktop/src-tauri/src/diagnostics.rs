@@ -140,6 +140,39 @@ pub struct InterfaceDto {
     pub is_default_route: bool,
 }
 
+fn current_day_month_keys() -> (String, String) {
+    let now = OffsetDateTime::now_utc();
+    let day_key = format!(
+        "{:04}-{:02}-{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    );
+    let month_key = format!("{:04}-{:02}", now.year(), u8::from(now.month()));
+    (day_key, month_key)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedPhoneUsage {
+    pub day_key: String,
+    pub daily_bytes: u64,
+    pub month_key: String,
+    pub monthly_bytes: u64,
+}
+
+impl Default for PersistedPhoneUsage {
+    fn default() -> Self {
+        let (day_key, month_key) = current_day_month_keys();
+        Self {
+            day_key,
+            daily_bytes: 0,
+            month_key,
+            monthly_bytes: 0,
+        }
+    }
+}
+
 pub struct DiagnosticsState {
     running: AtomicBool,
     latest: Mutex<Option<TrafficSnapshotDto>>,
@@ -149,6 +182,8 @@ pub struct DiagnosticsState {
     pub peer_trust_store: Mutex<peer_share::TrustStore>,
     pub local_proxy: Mutex<Option<Arc<bonding_engine::LocalProxyServer>>>,
     active_usage_profile: Mutex<bonding_engine::UsageProfile>,
+    reliability_settings: Mutex<bonding_engine::ReliabilitySettings>,
+    phone_usage: Mutex<PersistedPhoneUsage>,
 }
 
 impl DiagnosticsState {
@@ -162,6 +197,8 @@ impl DiagnosticsState {
             peer_trust_store: Mutex::new(peer_share::TrustStore::new()),
             local_proxy: Mutex::new(None),
             active_usage_profile: Mutex::new(bonding_engine::UsageProfile::Download),
+            reliability_settings: Mutex::new(bonding_engine::ReliabilitySettings::default()),
+            phone_usage: Mutex::new(PersistedPhoneUsage::default()),
         }
     }
 
@@ -171,6 +208,32 @@ impl DiagnosticsState {
 
     pub fn set_cached_usage_profile(&self, profile: bonding_engine::UsageProfile) {
         *lock(&self.active_usage_profile) = profile;
+    }
+
+    pub fn cached_reliability_settings(&self) -> bonding_engine::ReliabilitySettings {
+        lock(&self.reliability_settings).clone()
+    }
+
+    pub fn set_cached_reliability_settings(&self, settings: bonding_engine::ReliabilitySettings) {
+        *lock(&self.reliability_settings) = settings;
+    }
+
+    pub fn cached_phone_usage(&self) -> PersistedPhoneUsage {
+        let mut usage = lock(&self.phone_usage);
+        let (day_key, month_key) = current_day_month_keys();
+        if usage.day_key != day_key {
+            usage.day_key = day_key;
+            usage.daily_bytes = 0;
+        }
+        if usage.month_key != month_key {
+            usage.month_key = month_key;
+            usage.monthly_bytes = 0;
+        }
+        usage.clone()
+    }
+
+    pub fn set_cached_phone_usage(&self, next: PersistedPhoneUsage) {
+        *lock(&self.phone_usage) = next;
     }
 
     /// Number of speed-test runs currently tracked in memory.
@@ -1920,9 +1983,121 @@ pub struct LocalProxyTelemetryDto {
     pub floor_guard_explore_total: u64,
     pub usage_profile: bonding_engine::UsageProfile,
     pub usage_profile_history: Vec<bonding_engine::UsageProfileChangeRecord>,
+    pub boost_paused: bool,
+    pub boost_pause_reason: Option<String>,
+    pub boost_pause_retry_in_secs: Option<u64>,
+    pub recent_error_rate_pct: f64,
+    pub phone_daily_used_bytes: u64,
+    pub phone_monthly_used_bytes: u64,
+    pub phone_usage_pct: f64,
+    pub phone_warn_80: bool,
+    pub phone_blocked_100: bool,
+    pub bypass_routed_flows: u64,
+    pub active_affinity_domains: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReliabilitySettingsDto {
+    pub safe_sites_wifi_only: bool,
+    pub custom_bypass_domains: Vec<String>,
+    pub default_bypass_domains: Vec<String>,
+    pub affinity_window_secs: u64,
+    pub phone_daily_limit_mib: u64,
+    pub phone_monthly_limit_mib: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateReliabilitySettingsRequest {
+    pub safe_sites_wifi_only: bool,
+    pub custom_bypass_domains: Vec<String>,
+    pub affinity_window_secs: u64,
+    pub phone_daily_limit_mib: u64,
+    pub phone_monthly_limit_mib: u64,
 }
 
 const USAGE_PROFILE_SETTING_KEY: &str = "mode_a_usage_profile";
+const RELIABILITY_SETTINGS_KEY: &str = "mode_a_reliability_settings";
+const PHONE_USAGE_SETTING_KEY: &str = "mode_a_phone_usage";
+
+fn reliability_dto_from_engine(
+    settings: &bonding_engine::ReliabilitySettings,
+) -> ReliabilitySettingsDto {
+    ReliabilitySettingsDto {
+        safe_sites_wifi_only: settings.safe_sites_wifi_only,
+        custom_bypass_domains: settings.custom_bypass_domains.clone(),
+        default_bypass_domains: bonding_engine::default_safe_bypass_domains(),
+        affinity_window_secs: settings.affinity_window_secs,
+        phone_daily_limit_mib: settings.phone_daily_limit_mib,
+        phone_monthly_limit_mib: settings.phone_monthly_limit_mib,
+    }
+}
+
+pub async fn load_persisted_reliability_state(
+    state: &Arc<DiagnosticsState>,
+    pool: &crate::db::DatabaseState,
+) -> Result<(bonding_engine::ReliabilitySettings, PersistedPhoneUsage), IpcError> {
+    let saved_settings = crate::db::get_app_setting(pool, RELIABILITY_SETTINGS_KEY)
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?
+        .and_then(|raw| serde_json::from_str::<bonding_engine::ReliabilitySettings>(&raw).ok())
+        .unwrap_or_else(|| state.cached_reliability_settings());
+    state.set_cached_reliability_settings(saved_settings.clone());
+
+    let (today, month) = current_day_month_keys();
+    let mut usage = crate::db::get_app_setting(pool, PHONE_USAGE_SETTING_KEY)
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?
+        .and_then(|raw| serde_json::from_str::<PersistedPhoneUsage>(&raw).ok())
+        .unwrap_or_else(|| state.cached_phone_usage());
+    if usage.day_key != today {
+        usage.day_key = today;
+        usage.daily_bytes = 0;
+    }
+    if usage.month_key != month {
+        usage.month_key = month;
+        usage.monthly_bytes = 0;
+    }
+    state.set_cached_phone_usage(usage.clone());
+
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.set_reliability_settings(saved_settings.clone()).await;
+        server
+            .seed_phone_data_usage(usage.daily_bytes, usage.monthly_bytes)
+            .await;
+    }
+
+    Ok((saved_settings, usage))
+}
+
+async fn persist_phone_usage_if_changed(
+    state: &Arc<DiagnosticsState>,
+    pool: &crate::db::DatabaseState,
+    daily_bytes: u64,
+    monthly_bytes: u64,
+) {
+    let (day_key, month_key) = current_day_month_keys();
+    let current = state.cached_phone_usage();
+    if current.day_key == day_key
+        && current.month_key == month_key
+        && current.daily_bytes == daily_bytes
+        && current.monthly_bytes == monthly_bytes
+    {
+        return;
+    }
+    let updated = PersistedPhoneUsage {
+        day_key,
+        daily_bytes,
+        month_key,
+        monthly_bytes,
+    };
+    state.set_cached_phone_usage(updated.clone());
+    if let Ok(json) = serde_json::to_string(&updated) {
+        let _ = crate::db::set_app_setting(pool, PHONE_USAGE_SETTING_KEY, &json, &now_rfc3339()).await;
+    }
+}
 
 fn usage_profile_as_str(profile: bonding_engine::UsageProfile) -> &'static str {
     match profile {
@@ -1985,6 +2160,17 @@ impl From<bonding_engine::LocalProxyTelemetry> for LocalProxyTelemetryDto {
             floor_guard_explore_total: t.floor_guard_explore_total,
             usage_profile: t.usage_profile,
             usage_profile_history: t.usage_profile_history,
+            boost_paused: t.boost_paused,
+            boost_pause_reason: t.boost_pause_reason,
+            boost_pause_retry_in_secs: t.boost_pause_retry_in_secs,
+            recent_error_rate_pct: t.recent_error_rate_pct,
+            phone_daily_used_bytes: t.phone_daily_used_bytes,
+            phone_monthly_used_bytes: t.phone_monthly_used_bytes,
+            phone_usage_pct: t.phone_usage_pct,
+            phone_warn_80: t.phone_warn_80,
+            phone_blocked_100: t.phone_blocked_100,
+            bypass_routed_flows: t.bypass_routed_flows,
+            active_affinity_domains: t.active_affinity_domains,
         }
     }
 }
@@ -2027,6 +2213,12 @@ pub async fn try_auto_start_proxy(state: &Arc<DiagnosticsState>, port: u16) -> R
     let server = Arc::new(bonding_engine::LocalProxyServer::new(config, registry_arc));
     let active_profile = state.active_usage_profile();
     server.set_usage_profile(active_profile).await;
+    let rel = state.cached_reliability_settings();
+    server.set_reliability_settings(rel).await;
+    let usage = state.cached_phone_usage();
+    server
+        .seed_phone_data_usage(usage.daily_bytes, usage.monthly_bytes)
+        .await;
     server.start().await.map_err(|e| e.to_string())?;
 
     {
@@ -2089,6 +2281,12 @@ pub async fn start_local_proxy(
     let server = Arc::new(bonding_engine::LocalProxyServer::new(config, registry_arc));
     let active_profile = state.active_usage_profile();
     server.set_usage_profile(active_profile).await;
+    let rel = state.cached_reliability_settings();
+    server.set_reliability_settings(rel).await;
+    let usage = state.cached_phone_usage();
+    server
+        .seed_phone_data_usage(usage.daily_bytes, usage.monthly_bytes)
+        .await;
     server.start().await.map_err(|e| IpcError::internal(e))?;
 
     let telemetry = server.snapshot_telemetry().await;
@@ -2112,6 +2310,14 @@ pub async fn stop_local_proxy(
         guard.take()
     };
     if let Some(server) = maybe_server {
+        let telemetry = server.snapshot_telemetry().await;
+        persist_phone_usage_if_changed(
+            &state,
+            &pool,
+            telemetry.phone_daily_used_bytes,
+            telemetry.phone_monthly_used_bytes,
+        )
+        .await;
         server.stop();
     }
     let _ = crate::os_settings::restore_system_proxy_with(
@@ -2293,10 +2499,102 @@ pub async fn set_user_preferences(
     crate::os_settings::set_user_preferences(&pool, preferences, &now_rfc3339()).await
 }
 
+/// Retrieves Mode A reliability and phone data-budget settings (with built-in safe-site list).
+#[tauri::command]
+pub async fn get_reliability_settings(
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<ReliabilitySettingsDto, IpcError> {
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        let current = server.reliability_settings().await;
+        state.set_cached_reliability_settings(current.clone());
+        return Ok(reliability_dto_from_engine(&current));
+    }
+    let (settings, _) = load_persisted_reliability_state(&state, &pool).await?;
+    Ok(reliability_dto_from_engine(&settings))
+}
+
+/// Persists and applies Mode A reliability settings (`safe_sites_wifi_only`, custom bypass domains,
+/// domain affinity window, and phone daily/monthly data caps).
+#[tauri::command]
+pub async fn set_reliability_settings(
+    settings: UpdateReliabilitySettingsRequest,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<ReliabilitySettingsDto, IpcError> {
+    let sanitized = bonding_engine::ReliabilitySettings {
+        safe_sites_wifi_only: settings.safe_sites_wifi_only,
+        custom_bypass_domains: settings
+            .custom_bypass_domains
+            .into_iter()
+            .map(|d| d.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect(),
+        affinity_window_secs: settings.affinity_window_secs,
+        phone_daily_limit_mib: settings.phone_daily_limit_mib,
+        phone_monthly_limit_mib: settings.phone_monthly_limit_mib,
+    };
+    let json = serde_json::to_string(&sanitized)
+        .map_err(|e| IpcError::internal(format!("failed to serialize reliability settings: {e}")))?;
+    crate::db::set_app_setting(&pool, RELIABILITY_SETTINGS_KEY, &json, &now_rfc3339())
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?;
+
+    state.set_cached_reliability_settings(sanitized.clone());
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.set_reliability_settings(sanitized.clone()).await;
+    }
+    Ok(reliability_dto_from_engine(&sanitized))
+}
+
+/// Resets persisted daily and/or monthly phone data counters.
+#[tauri::command]
+pub async fn reset_phone_data_usage(
+    reset_daily: bool,
+    reset_monthly: bool,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<PersistedPhoneUsage, IpcError> {
+    let mut usage = state.cached_phone_usage();
+    if reset_daily {
+        usage.daily_bytes = 0;
+    }
+    if reset_monthly {
+        usage.monthly_bytes = 0;
+    }
+    state.set_cached_phone_usage(usage.clone());
+    let json = serde_json::to_string(&usage)
+        .map_err(|e| IpcError::internal(format!("failed to serialize phone usage: {e}")))?;
+    crate::db::set_app_setting(&pool, PHONE_USAGE_SETTING_KEY, &json, &now_rfc3339())
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?;
+
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.reset_phone_data_usage(reset_daily, reset_monthly).await;
+    }
+    Ok(usage)
+}
+
+/// Clears any active Never-Worse Guard Boost pause immediately.
+#[tauri::command]
+pub async fn clear_boost_pause(
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+) -> Result<(), IpcError> {
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.clear_boost_pause().await;
+    }
+    Ok(())
+}
+
 /// Retrieves real-time telemetry from the Direct Local Multi-WAN Proxy.
 #[tauri::command]
 pub async fn get_local_proxy_status(
     state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
 ) -> Result<LocalProxyTelemetryDto, IpcError> {
     let maybe_server = {
         let guard = lock(&state.local_proxy);
@@ -2305,8 +2603,26 @@ pub async fn get_local_proxy_status(
 
     if let Some(server) = maybe_server {
         let telemetry = server.snapshot_telemetry().await;
+        persist_phone_usage_if_changed(
+            &state,
+            &pool,
+            telemetry.phone_daily_used_bytes,
+            telemetry.phone_monthly_used_bytes,
+        )
+        .await;
         Ok(telemetry.into())
     } else {
+        let rel = state.cached_reliability_settings();
+        let usage = state.cached_phone_usage();
+        let mut phone_usage_pct = 0.0_f64;
+        if rel.phone_daily_limit_mib > 0 {
+            phone_usage_pct = phone_usage_pct
+                .max((usage.daily_bytes as f64 / (rel.phone_daily_limit_mib as f64 * 1_048_576.0)) * 100.0);
+        }
+        if rel.phone_monthly_limit_mib > 0 {
+            phone_usage_pct = phone_usage_pct
+                .max((usage.monthly_bytes as f64 / (rel.phone_monthly_limit_mib as f64 * 1_048_576.0)) * 100.0);
+        }
         Ok(LocalProxyTelemetryDto {
             is_running: false,
             listen_addr: "127.0.0.1:10808".into(),
@@ -2332,6 +2648,17 @@ pub async fn get_local_proxy_status(
             floor_guard_explore_total: 0,
             usage_profile: state.active_usage_profile(),
             usage_profile_history: Vec::new(),
+            boost_paused: false,
+            boost_pause_reason: None,
+            boost_pause_retry_in_secs: None,
+            recent_error_rate_pct: 0.0,
+            phone_daily_used_bytes: usage.daily_bytes,
+            phone_monthly_used_bytes: usage.monthly_bytes,
+            phone_usage_pct,
+            phone_warn_80: phone_usage_pct >= 80.0,
+            phone_blocked_100: phone_usage_pct >= 100.0,
+            bypass_routed_flows: 0,
+            active_affinity_domains: 0,
         })
     }
 }

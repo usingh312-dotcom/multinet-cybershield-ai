@@ -798,3 +798,54 @@ fn user_preferences_and_system_proxy_status_ipc_work_cleanly() {
     assert_eq!(sys_proxy["applied"], false);
     assert_eq!(sys_proxy["hasPendingBackup"], false);
 }
+
+#[test]
+fn reliability_settings_and_phone_data_budget_ipc_persist_cleanly() {
+    let (_app, webview) = build_test_app();
+
+    let initial = invoke_ok(&webview, "get_reliability_settings", json!({}));
+    assert_eq!(initial["safeSitesWifiOnly"], true);
+    assert_eq!(initial["affinityWindowSecs"], 300);
+    assert_eq!(initial["phoneDailyLimitMib"], 0);
+    assert!(
+        initial["defaultBypassDomains"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "built-in safe domains must be surfaced"
+    );
+
+    let updated = invoke_ok(
+        &webview,
+        "set_reliability_settings",
+        json!({
+            "settings": {
+                "safeSitesWifiOnly": false,
+                "customBypassDomains": ["*.intranet.corp", "otp.example.in"],
+                "affinityWindowSecs": 600,
+                "phoneDailyLimitMib": 512,
+                "phoneMonthlyLimitMib": 4096
+            }
+        }),
+    );
+    assert_eq!(updated["safeSitesWifiOnly"], false);
+    assert_eq!(updated["affinityWindowSecs"], 600);
+    assert_eq!(updated["phoneDailyLimitMib"], 512);
+    assert_eq!(updated["phoneMonthlyLimitMib"], 4096);
+    assert_eq!(
+        updated["customBypassDomains"],
+        json!(["intranet.corp", "otp.example.in"])
+    );
+
+    let fetched = invoke_ok(&webview, "get_reliability_settings", json!({}));
+    assert_eq!(fetched["safeSitesWifiOnly"], false);
+    assert_eq!(fetched["affinityWindowSecs"], 600);
+    assert_eq!(fetched["phoneDailyLimitMib"], 512);
+
+    let reset = invoke_ok(
+        &webview,
+        "reset_phone_data_usage",
+        json!({ "resetDaily": true, "resetMonthly": true }),
+    );
+    assert_eq!(reset["dailyBytes"], 0);
+    assert_eq!(reset["monthlyBytes"], 0);
+}

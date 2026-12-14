@@ -364,6 +364,8 @@ describe("NM-08.UX1 Simple Mode UI", () => {
       safeSitesWifiOnly: true,
       customBypassDomains: [] as string[],
       defaultBypassDomains: ["hdfcbank.com"],
+      affinityMode: "smart",
+      affinitySmartMaxFlows: 2,
       affinityWindowSecs: 300,
       phoneDailyLimitMib: 500,
       phoneMonthlyLimitMib: 2000,
@@ -454,6 +456,9 @@ describe("NM-08.UX1 Simple Mode UI", () => {
     await waitFor(() => expect(screen.getByRole("switch", { name: "Safe sites use Wi-Fi only" })).toBeInTheDocument());
     await user.click(screen.getByRole("switch", { name: "Safe sites use Wi-Fi only" }));
     await waitFor(() => expect(relSettings.safeSitesWifiOnly).toBe(false));
+    const stabilityGroup = screen.getByRole("radiogroup", { name: "Site stability mode" });
+    await user.click(within(stabilityGroup).getByRole("radio", { name: "Strict" }));
+    await waitFor(() => expect(relSettings.affinityMode).toBe("strict"));
     expect(screen.getByLabelText("Daily limit (MB)")).toHaveValue(500);
     expect(screen.getByLabelText("Monthly limit (MB)")).toHaveValue(2000);
     assertNoJargon(settingsView.container);

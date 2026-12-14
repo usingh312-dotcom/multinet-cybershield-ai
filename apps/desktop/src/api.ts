@@ -882,10 +882,14 @@ export async function setUserPreferences(preferences: UserPreferences): Promise<
   return invokeNative<UserPreferences>("set_user_preferences", { preferences });
 }
 
+export type AffinityMode = "off" | "smart" | "strict";
+
 export type ReliabilitySettings = {
   safeSitesWifiOnly: boolean;
   customBypassDomains: string[];
   defaultBypassDomains: string[];
+  affinityMode: AffinityMode;
+  affinitySmartMaxFlows: number;
   affinityWindowSecs: number;
   phoneDailyLimitMib: number;
   phoneMonthlyLimitMib: number;
@@ -894,6 +898,8 @@ export type ReliabilitySettings = {
 export type UpdateReliabilitySettingsRequest = {
   safeSitesWifiOnly: boolean;
   customBypassDomains: string[];
+  affinityMode?: AffinityMode;
+  affinitySmartMaxFlows?: number;
   affinityWindowSecs: number;
   phoneDailyLimitMib: number;
   phoneMonthlyLimitMib: number;

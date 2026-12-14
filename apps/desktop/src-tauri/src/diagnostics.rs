@@ -1996,12 +1996,20 @@ pub struct LocalProxyTelemetryDto {
     pub active_affinity_domains: usize,
 }
 
+fn default_smart_max_flows_dto() -> usize {
+    bonding_engine::DEFAULT_AFFINITY_SMART_MAX_FLOWS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReliabilitySettingsDto {
     pub safe_sites_wifi_only: bool,
     pub custom_bypass_domains: Vec<String>,
     pub default_bypass_domains: Vec<String>,
+    #[serde(default)]
+    pub affinity_mode: bonding_engine::AffinityMode,
+    #[serde(default = "default_smart_max_flows_dto")]
+    pub affinity_smart_max_flows: usize,
     pub affinity_window_secs: u64,
     pub phone_daily_limit_mib: u64,
     pub phone_monthly_limit_mib: u64,
@@ -2012,6 +2020,10 @@ pub struct ReliabilitySettingsDto {
 pub struct UpdateReliabilitySettingsRequest {
     pub safe_sites_wifi_only: bool,
     pub custom_bypass_domains: Vec<String>,
+    #[serde(default)]
+    pub affinity_mode: bonding_engine::AffinityMode,
+    #[serde(default = "default_smart_max_flows_dto")]
+    pub affinity_smart_max_flows: usize,
     pub affinity_window_secs: u64,
     pub phone_daily_limit_mib: u64,
     pub phone_monthly_limit_mib: u64,
@@ -2028,6 +2040,8 @@ fn reliability_dto_from_engine(
         safe_sites_wifi_only: settings.safe_sites_wifi_only,
         custom_bypass_domains: settings.custom_bypass_domains.clone(),
         default_bypass_domains: bonding_engine::default_safe_bypass_domains(),
+        affinity_mode: settings.affinity_mode,
+        affinity_smart_max_flows: settings.affinity_smart_max_flows,
         affinity_window_secs: settings.affinity_window_secs,
         phone_daily_limit_mib: settings.phone_daily_limit_mib,
         phone_monthly_limit_mib: settings.phone_monthly_limit_mib,
@@ -2531,6 +2545,8 @@ pub async fn set_reliability_settings(
             .map(|d| d.trim().trim_start_matches("*.").trim_end_matches('.').to_ascii_lowercase())
             .filter(|d| !d.is_empty())
             .collect(),
+        affinity_mode: settings.affinity_mode,
+        affinity_smart_max_flows: settings.affinity_smart_max_flows.max(1),
         affinity_window_secs: settings.affinity_window_secs,
         phone_daily_limit_mib: settings.phone_daily_limit_mib,
         phone_monthly_limit_mib: settings.phone_monthly_limit_mib,

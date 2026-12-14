@@ -805,6 +805,8 @@ fn reliability_settings_and_phone_data_budget_ipc_persist_cleanly() {
 
     let initial = invoke_ok(&webview, "get_reliability_settings", json!({}));
     assert_eq!(initial["safeSitesWifiOnly"], true);
+    assert_eq!(initial["affinityMode"], "smart");
+    assert_eq!(initial["affinitySmartMaxFlows"], 2);
     assert_eq!(initial["affinityWindowSecs"], 300);
     assert_eq!(initial["phoneDailyLimitMib"], 0);
     assert!(
@@ -821,6 +823,8 @@ fn reliability_settings_and_phone_data_budget_ipc_persist_cleanly() {
             "settings": {
                 "safeSitesWifiOnly": false,
                 "customBypassDomains": ["*.intranet.corp", "otp.example.in"],
+                "affinityMode": "strict",
+                "affinitySmartMaxFlows": 3,
                 "affinityWindowSecs": 600,
                 "phoneDailyLimitMib": 512,
                 "phoneMonthlyLimitMib": 4096
@@ -828,6 +832,8 @@ fn reliability_settings_and_phone_data_budget_ipc_persist_cleanly() {
         }),
     );
     assert_eq!(updated["safeSitesWifiOnly"], false);
+    assert_eq!(updated["affinityMode"], "strict");
+    assert_eq!(updated["affinitySmartMaxFlows"], 3);
     assert_eq!(updated["affinityWindowSecs"], 600);
     assert_eq!(updated["phoneDailyLimitMib"], 512);
     assert_eq!(updated["phoneMonthlyLimitMib"], 4096);
@@ -838,6 +844,7 @@ fn reliability_settings_and_phone_data_budget_ipc_persist_cleanly() {
 
     let fetched = invoke_ok(&webview, "get_reliability_settings", json!({}));
     assert_eq!(fetched["safeSitesWifiOnly"], false);
+    assert_eq!(fetched["affinityMode"], "strict");
     assert_eq!(fetched["affinityWindowSecs"], 600);
     assert_eq!(fetched["phoneDailyLimitMib"], 512);
 

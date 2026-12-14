@@ -29,6 +29,8 @@ export default function SettingsPage() {
     safeSitesWifiOnly: true,
     customBypassDomains: [],
     defaultBypassDomains: [],
+    affinityMode: "smart",
+    affinitySmartMaxFlows: 2,
     affinityWindowSecs: 300,
     phoneDailyLimitMib: 0,
     phoneMonthlyLimitMib: 0,
@@ -102,6 +104,8 @@ export default function SettingsPage() {
       const saved = await setReliabilitySettings({
         safeSitesWifiOnly: next.safeSitesWifiOnly,
         customBypassDomains: next.customBypassDomains,
+        affinityMode: next.affinityMode,
+        affinitySmartMaxFlows: next.affinitySmartMaxFlows,
         affinityWindowSecs: next.affinityWindowSecs,
         phoneDailyLimitMib: next.phoneDailyLimitMib,
         phoneMonthlyLimitMib: next.phoneMonthlyLimitMib,
@@ -248,6 +252,53 @@ export default function SettingsPage() {
               )}
             />
           </button>
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="max-w-xl">
+              <h2 className="text-lg font-bold text-slate-900">Site stability mode</h2>
+              <p className="mt-1 text-base text-slate-600">
+                Smart keeps browsing logins steady while letting multi-part downloads use both networks.
+              </p>
+            </div>
+            <div
+              role="radiogroup"
+              aria-label="Site stability mode"
+              className="inline-flex rounded-2xl border border-slate-200 bg-slate-100 p-1"
+            >
+              {(
+                [
+                  { id: "off" as const, label: "Off" },
+                  { id: "smart" as const, label: "Smart" },
+                  { id: "strict" as const, label: "Strict" },
+                ] as const
+              ).map((option) => {
+                const selected = (reliability.affinityMode ?? "smart") === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={!nativeRuntime || reliabilityBusy}
+                    onClick={() =>
+                      void saveReliability({
+                        ...reliability,
+                        affinityMode: option.id,
+                      })
+                    }
+                    className={cn(
+                      "rounded-xl px-4 py-1.5 text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-55",
+                      selected ? "bg-white text-blue-700 shadow-sm" : "text-slate-600 hover:text-slate-900"
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">

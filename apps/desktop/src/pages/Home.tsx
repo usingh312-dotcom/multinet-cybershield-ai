@@ -6,11 +6,14 @@ import {
   getTrafficHistory,
   getTrafficSnapshot,
   listNetworkInterfaces,
+  listWanPaths,
+  setReliabilitySettings,
   startLocalProxy,
   stopLocalProxy,
   type BackendInterface,
   type BackendTrafficSample,
   type BackendTrafficSnapshot,
+  type BackendWanPath,
   type LocalProxyTelemetry,
   type ReliabilitySettings,
   type SystemProxyStatus,
@@ -20,7 +23,10 @@ import {
   buildHomeConnectionLinks,
   isBoostTrafficRecent,
   mergeSparklineSamples,
+  readRememberedPhoneLimitChoice,
   resolveHomeBoostStatus,
+  saveRememberedPhoneLimitChoice,
+  shouldPromptPhoneLimitOnBoostOn,
   updateLastBoostTrafficAt,
   type SparklinePoint,
 } from "../lib/homeStatus";
@@ -89,7 +95,7 @@ function SpeedSparkline({ points }: { points: SparklinePoint[] }) {
       </svg>
       <div className="flex items-center justify-between text-xs text-slate-500 tabular-nums">
         <span>Last 60 seconds</span>
-        <span>Peak {maxMbps.toFixed(1)} Mbps</span>
+        <span>Peak (last 60 s) {maxMbps.toFixed(1)} Mbps</span>
       </div>
     </div>
   );
@@ -101,6 +107,7 @@ export default function HomePage() {
   const syncUsageProfile = useDiagnosticsStore((s) => s.syncUsageProfile);
 
   const [interfaces, setInterfaces] = useState<BackendInterface[]>([]);
+  const [wanPaths, setWanPaths] = useState<BackendWanPath[]>([]);
   const [proxyStatus, setProxyStatus] = useState<LocalProxyTelemetry | null>(null);
   const [snapshot, setSnapshot] = useState<BackendTrafficSnapshot | null>(null);
   const [backendHistory, setBackendHistory] = useState<BackendTrafficSample[]>([]);
@@ -109,6 +116,10 @@ export default function HomePage() {
   const [reliability, setReliability] = useState<ReliabilitySettings | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(nativeRuntime);
   const [lastBoostTrafficAtMs, setLastBoostTrafficAtMs] = useState<number | null>(null);
+  const [showPhoneLimitPrompt, setShowPhoneLimitPrompt] = useState(false);
+  const [customModeOpen, setCustomModeOpen] = useState(false);
+  const [customLimitGb, setCustomLimitGb] = useState("3");
+  const [customLimitError, setCustomLimitError] = useState<string | null>(null);
   const [toggling, setToggling] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -122,8 +133,9 @@ export default function HomePage() {
     }
 
     const nowMs = Date.now();
-    const [ifRes, proxyRes, snapRes, histRes, sysRes, relRes] = await Promise.allSettled([
+    const [ifRes, wanRes, proxyRes, snapRes, histRes, sysRes, relRes] = await Promise.allSettled([
       listNetworkInterfaces(),
+      listWanPaths(),
       getLocalProxyStatus(),
       getTrafficSnapshot(),
       getTrafficHistory(null, 60),
@@ -133,6 +145,10 @@ export default function HomePage() {
 
     if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
       setInterfaces(ifRes.value);
+    }
+
+    if (wanRes.status === "fulfilled" && Array.isArray(wanRes.value)) {
+      setWanPaths(wanRes.value);
     }
 
     if (proxyRes.status === "fulfilled") {
@@ -195,7 +211,11 @@ export default function HomePage() {
     return () => window.clearInterval(id);
   }, [nativeRuntime, refreshHome]);
 
-  const linkViews = buildHomeConnectionLinks(interfaces, nativeRuntime ? snapshot : null);
+  const linkViews = buildHomeConnectionLinks(
+    interfaces,
+    nativeRuntime ? snapshot : null,
+    nativeRuntime ? wanPaths : [],
+  );
   const wifiLink = linkViews[0];
   const phoneLink = linkViews[1];
   const connectedLinksCount = linkViews.filter((l) => l.connected).length;
@@ -252,22 +272,14 @@ export default function HomePage() {
       ? Math.min(100, Math.max(0, Math.round((phoneDailyUsedMib / phoneDailyLimitMib) * 100)))
       : 0;
 
-  const handleToggleBoost = async () => {
-    if (!nativeRuntime || toggling) return;
+  const startBoostNow = async () => {
     setToggling(true);
     setErrorMsg(null);
     try {
-      if (isRunning) {
-        await stopLocalProxy();
-        prevProxyRef.current = null;
-        lastBoostTrafficAtRef.current = null;
-        setLastBoostTrafficAtMs(null);
-      } else {
-        await startLocalProxy();
-        prevProxyRef.current = null;
-        lastBoostTrafficAtRef.current = null;
-        setLastBoostTrafficAtMs(null);
-      }
+      await startLocalProxy();
+      prevProxyRef.current = null;
+      lastBoostTrafficAtRef.current = null;
+      setLastBoostTrafficAtMs(null);
       await refreshHome();
     } catch (err) {
       setErrorMsg(
@@ -276,6 +288,93 @@ export default function HomePage() {
     } finally {
       setToggling(false);
     }
+  };
+
+  const handleToggleBoost = async () => {
+    if (!nativeRuntime || toggling) return;
+    if (isRunning) {
+      setToggling(true);
+      setErrorMsg(null);
+      try {
+        await stopLocalProxy();
+        prevProxyRef.current = null;
+        lastBoostTrafficAtRef.current = null;
+        setLastBoostTrafficAtMs(null);
+        await refreshHome();
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Could not change Boost state.",
+        );
+      } finally {
+        setToggling(false);
+      }
+      return;
+    }
+
+    if (
+      shouldPromptPhoneLimitOnBoostOn({
+        hasPhoneLink: phoneLink.isPhoneLink,
+        reliability,
+        rememberedChoice: readRememberedPhoneLimitChoice(),
+      })
+    ) {
+      setCustomModeOpen(false);
+      setCustomLimitError(null);
+      setShowPhoneLimitPrompt(true);
+      return;
+    }
+
+    await startBoostNow();
+  };
+
+  const handlePhoneLimitDecision = async (dailyMib: number | null) => {
+    if (!nativeRuntime || toggling) return;
+    setErrorMsg(null);
+    setCustomLimitError(null);
+    if (dailyMib === null) {
+      saveRememberedPhoneLimitChoice("no-limit");
+      setShowPhoneLimitPrompt(false);
+      await startBoostNow();
+      return;
+    }
+
+    if (!reliability) return;
+    setToggling(true);
+    try {
+      const updated = await setReliabilitySettings({
+        safeSitesWifiOnly: reliability.safeSitesWifiOnly,
+        customBypassDomains: reliability.customBypassDomains,
+        affinityMode: reliability.affinityMode,
+        affinitySmartMaxFlows: reliability.affinitySmartMaxFlows,
+        affinityWindowSecs: reliability.affinityWindowSecs,
+        phoneDailyLimitMib: dailyMib,
+        phoneMonthlyLimitMib: reliability.phoneMonthlyLimitMib,
+      });
+      setReliability(updated);
+      saveRememberedPhoneLimitChoice(`limit:${dailyMib}`);
+      setShowPhoneLimitPrompt(false);
+      await startLocalProxy();
+      prevProxyRef.current = null;
+      lastBoostTrafficAtRef.current = null;
+      setLastBoostTrafficAtMs(null);
+      await refreshHome();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Could not save phone data limit.",
+      );
+    } finally {
+      setToggling(false);
+    }
+  };
+
+  const handleSaveCustomLimit = async () => {
+    const parsedGb = Number(customLimitGb);
+    if (!Number.isFinite(parsedGb) || parsedGb < 0.1 || parsedGb > 1000) {
+      setCustomLimitError("Enter a limit between 0.1 GB and 1000 GB.");
+      return;
+    }
+    const mib = Math.max(100, Math.round(parsedGb * 1024));
+    await handlePhoneLimitDecision(mib);
   };
 
   return (
@@ -376,6 +475,99 @@ export default function HomePage() {
         )}
       </section>
 
+      {showPhoneLimitPrompt && (
+        <section
+          role="dialog"
+          aria-label="Set a daily phone data limit"
+          className="rounded-2xl border border-blue-200 bg-blue-50/90 p-5 shadow-sm space-y-3"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-slate-900">
+                Set a daily phone data limit
+              </h2>
+              <p className="text-sm text-slate-700">
+                Your phone connection is ready. Pick a daily limit before turning Boost on, or choose No limit explicitly.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={toggling}
+              onClick={() => setShowPhoneLimitPrompt(false)}
+              className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {[
+              { label: "1 GB", mib: 1024 },
+              { label: "2 GB", mib: 2048 },
+              { label: "5 GB", mib: 5120 },
+            ].map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                disabled={toggling}
+                onClick={() => void handlePhoneLimitDecision(preset.mib)}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm hover:bg-blue-700 disabled:opacity-60"
+              >
+                {preset.label}
+              </button>
+            ))}
+            <button
+              type="button"
+              disabled={toggling}
+              onClick={() => {
+                setCustomModeOpen((v) => !v);
+                setCustomLimitError(null);
+              }}
+              className="rounded-xl border border-blue-300 bg-white px-4 py-2 text-sm font-semibold text-blue-700 hover:bg-blue-50 disabled:opacity-60"
+            >
+              Custom
+            </button>
+            <button
+              type="button"
+              disabled={toggling}
+              onClick={() => void handlePhoneLimitDecision(null)}
+              className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-60"
+            >
+              No limit
+            </button>
+          </div>
+
+          {customModeOpen && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <label htmlFor="custom-phone-limit-gb" className="text-sm font-medium text-slate-700">
+                Daily limit (GB):
+              </label>
+              <input
+                id="custom-phone-limit-gb"
+                type="number"
+                min={0.1}
+                max={1000}
+                step={0.5}
+                value={customLimitGb}
+                onChange={(e) => setCustomLimitGb(e.target.value)}
+                className="w-28 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-900 tabular-nums"
+              />
+              <button
+                type="button"
+                disabled={toggling}
+                onClick={() => void handleSaveCustomLimit()}
+                className="rounded-xl bg-blue-600 px-4 py-1.5 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60"
+              >
+                Save &amp; turn Boost ON
+              </button>
+              {customLimitError && (
+                <span className="text-xs font-medium text-red-700">{customLimitError}</span>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Top Row: 3 Equal-Height Cards */}
       <section
         aria-label="Overview cards"
@@ -427,15 +619,16 @@ export default function HomePage() {
                         </span>
                       )}
                     </div>
-                    {item.usageSharePct !== null && (
-                      <div
-                        aria-hidden="true"
-                        className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100"
-                      >
-                        <div
-                          className="h-full rounded-full bg-blue-500 transition-[width] duration-300"
-                          style={{ width: `${item.usageSharePct}%` }}
-                        />
+                    {(item.usageSharePct !== null || item.latencyMs !== null) && (
+                      <div className="flex items-center justify-between gap-2 pl-5 text-xs text-slate-500 tabular-nums">
+                        {item.latencyMs !== null ? (
+                          <span>Latency {item.latencyMs} ms</span>
+                        ) : (
+                          <span />
+                        )}
+                        {item.usageSharePct !== null && (
+                          <span>{item.usageSharePct}% share of traffic</span>
+                        )}
                       </div>
                     )}
                     {item.helperText && (
@@ -627,7 +820,7 @@ export default function HomePage() {
           </div>
 
           <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            Not active yet · your browser and download apps work normally with Boost
+            Until the built-in manager arrives, apps that use Boost can still download over both links.
           </p>
         </div>
 

@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import HomePage from "../../pages/Home";
 import {
   BOOST_TRAFFIC_ACTIVE_WINDOW_MS,
+  PHONE_LIMIT_PROMPT_STORAGE_KEY,
   isBoostTrafficRecent,
+  readRememberedPhoneLimitChoice,
   resolveHomeBoostStatus,
+  shouldPromptPhoneLimitOnBoostOn,
   updateLastBoostTrafficAt,
 } from "../../lib/homeStatus";
 import type { LocalProxyTelemetry } from "../../api";
@@ -71,6 +75,7 @@ function makeTelemetry(overrides: Partial<LocalProxyTelemetry> = {}): LocalProxy
 
 function resetStores() {
   (globalThis as Record<string, unknown>).__TAURI_TEST_RUNTIME__ = true;
+  window.localStorage.removeItem(PHONE_LIMIT_PROMPT_STORAGE_KEY);
   resetSystemStore();
   resetDiagnosticsStore();
   useAppStore.setState({ active: "home", sidebarCollapsed: false });
@@ -276,7 +281,14 @@ describe("NM-08.UX2 Home screen honest status and layout", () => {
       screen.getByText("Turn on 'Apply to my PC' in Boost to send apps through Boost"),
     ).toBeInTheDocument();
     expect(screen.getByRole("img", { name: "Live speed over the last 60 seconds" })).toBeInTheDocument();
+    expect(screen.getByText(/Peak \(last 60 s\)/i)).toBeInTheDocument();
     expect(screen.getByText("Wi-Fi 0.0 Mbps · Phone (USB) 0.0 Mbps")).toBeInTheDocument();
+    expect(screen.getAllByText("0% share of traffic").length).toBe(2);
+    expect(
+      screen.getByText(
+        "Until the built-in manager arrives, apps that use Boost can still download over both links.",
+      ),
+    ).toBeInTheDocument();
     expect(screen.queryByText("Phone data today")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Set a limit" })).toBeInTheDocument();
     expect(screen.getByText("DNS protection")).toBeInTheDocument();
@@ -287,6 +299,204 @@ describe("NM-08.UX2 Home screen honest status and layout", () => {
     for (const pat of FORBIDDEN_JARGON) {
       expect(text).not.toMatch(pat);
     }
+  });
+
+  it("shows probed per-link latency and share of traffic %, hiding latency when unprobed", async () => {
+    resetStores();
+    invokeMock.mockImplementation(async (command: string) => {
+      switch (command) {
+        case "list_network_interfaces":
+          return [WIFI_CONNECTED, PHONE_USB_CONNECTED];
+        case "list_wan_paths":
+          return [
+            {
+              pathId: "wifi-if9",
+              interfaceId: "{wifi-guid}",
+              interfaceIndex: 9,
+              rttMs: 18.4,
+              lastHealthCheckMs: 1_797_000_000_000,
+              available: true,
+              state: "healthy",
+            },
+            {
+              pathId: "usb-if14",
+              interfaceId: "{usb-guid}",
+              interfaceIndex: 14,
+              rttMs: 0,
+              lastHealthCheckMs: 0,
+              available: true,
+              state: "disconnected",
+            },
+          ];
+        case "get_local_proxy_status":
+          return makeTelemetry({ isRunning: true, activeFlowsCount: 2, totalRxBytes: 5_000_000 });
+        case "get_traffic_snapshot":
+          return {
+            sampledAt: "2026-12-14T12:00:00Z",
+            source: "GetIfTable2",
+            monitorActive: true,
+            interfaces: [
+              {
+                interfaceId: "{wifi-guid}",
+                interfaceIndex: 9,
+                name: "Wi-Fi",
+                description: "Intel(R) Wi-Fi 6",
+                kind: "wifi",
+                isPhysical: true,
+                isUp: true,
+                rxBps: 25_000_000,
+                txBps: 0,
+                sessionRxBytes: 0,
+                sessionTxBytes: 0,
+                totalRxBytes: 0,
+                totalTxBytes: 0,
+                counterReset: false,
+              },
+              {
+                interfaceId: "{usb-guid}",
+                interfaceIndex: 14,
+                name: "Ethernet 2",
+                description: "Remote NDIS based Internet Sharing Device",
+                kind: "ethernet",
+                isPhysical: true,
+                isUp: true,
+                rxBps: 15_000_000,
+                txBps: 0,
+                sessionRxBytes: 0,
+                sessionTxBytes: 0,
+                totalRxBytes: 0,
+                totalTxBytes: 0,
+                counterReset: false,
+              },
+            ],
+            physicalRxBps: 40_000_000,
+            physicalTxBps: 0,
+            sessionRxBytes: 0,
+            sessionTxBytes: 0,
+            totalRxBytes: 0,
+            totalTxBytes: 0,
+            peakCombinedBps: 40_000_000,
+          };
+        default:
+          return null;
+      }
+    });
+
+    render(<HomePage />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Latency 18 ms")).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/Latency 0 ms/i)).not.toBeInTheDocument();
+    expect(screen.getByText("63% share of traffic")).toBeInTheDocument();
+    expect(screen.getByText("38% share of traffic")).toBeInTheDocument();
+  });
+
+  it("prompts once on first Boost ON with phone connected, requires explicit No limit, and remembers chosen limit", async () => {
+    resetStores();
+    let isRunning = false;
+    let savedDailyMib = 0;
+    let startCalls = 0;
+
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      switch (command) {
+        case "list_network_interfaces":
+          return [WIFI_CONNECTED, PHONE_USB_CONNECTED];
+        case "get_local_proxy_status":
+          return makeTelemetry({ isRunning, activeFlowsCount: 0, phoneDailyUsedBytes: 0 });
+        case "get_reliability_settings":
+          return {
+            safeSitesWifiOnly: true,
+            customBypassDomains: [],
+            defaultBypassDomains: [],
+            affinityMode: "smart",
+            affinitySmartMaxFlows: 2,
+            affinityWindowSecs: 300,
+            phoneDailyLimitMib: savedDailyMib,
+            phoneMonthlyLimitMib: 0,
+          };
+        case "set_reliability_settings": {
+          const req = (args as { settings: { phoneDailyLimitMib: number } }).settings;
+          savedDailyMib = req.phoneDailyLimitMib;
+          return {
+            safeSitesWifiOnly: true,
+            customBypassDomains: [],
+            defaultBypassDomains: [],
+            affinityMode: "smart",
+            affinitySmartMaxFlows: 2,
+            affinityWindowSecs: 300,
+            phoneDailyLimitMib: savedDailyMib,
+            phoneMonthlyLimitMib: 0,
+          };
+        }
+        case "start_local_proxy":
+          startCalls += 1;
+          isRunning = true;
+          return makeTelemetry({ isRunning: true });
+        default:
+          return null;
+      }
+    });
+
+    const user = userEvent.setup();
+    render(<HomePage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Turn Boost ON" })).toBeEnabled();
+    });
+
+    // Click Turn Boost ON -> friendly one-time prompt opens; Cancel must NOT remember No limit or start Boost.
+    await user.click(screen.getByRole("button", { name: "Turn Boost ON" }));
+    const dialog = await screen.findByRole("dialog", { name: "Set a daily phone data limit" });
+    expect(dialog).toBeInTheDocument();
+    expect(startCalls).toBe(0);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(readRememberedPhoneLimitChoice()).toBeNull();
+    expect(
+      shouldPromptPhoneLimitOnBoostOn({
+        hasPhoneLink: true,
+        reliability: {
+          safeSitesWifiOnly: true,
+          customBypassDomains: [],
+          defaultBypassDomains: [],
+          affinityMode: "smart",
+          affinitySmartMaxFlows: 2,
+          affinityWindowSecs: 300,
+          phoneDailyLimitMib: 0,
+          phoneMonthlyLimitMib: 0,
+        },
+        rememberedChoice: readRememberedPhoneLimitChoice(),
+      }),
+    ).toBe(true);
+
+    // Click Turn Boost ON again -> choose "2 GB" preset -> saves 2048 MiB, starts Boost, and won't re-prompt.
+    await user.click(screen.getByRole("button", { name: "Turn Boost ON" }));
+    expect(screen.getByRole("button", { name: "1 GB" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "5 GB" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Custom" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "No limit" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "2 GB" }));
+
+    await waitFor(() => {
+      expect(savedDailyMib).toBe(2048);
+      expect(startCalls).toBe(1);
+      expect(readRememberedPhoneLimitChoice()).toBe("limit:2048");
+    });
+
+    // Also verify explicit No limit remembers choice cleanly when limit is 0.
+    window.localStorage.removeItem(PHONE_LIMIT_PROMPT_STORAGE_KEY);
+    savedDailyMib = 0;
+    isRunning = false;
+    const secondView = render(<HomePage />);
+    await waitFor(() => {
+      expect(secondView.getAllByRole("button", { name: "Turn Boost ON" }).length).toBeGreaterThan(0);
+    });
+    await user.click(secondView.getAllByRole("button", { name: "Turn Boost ON" })[0]);
+    await user.click(await screen.findByRole("button", { name: "No limit" }));
+    await waitFor(() => {
+      expect(readRememberedPhoneLimitChoice()).toBe("no-limit");
+      expect(startCalls).toBe(2);
+    });
   });
 
   it("shows Phone data today progress bar when daily limit is set and hides missing sparkline/rates honestly", async () => {

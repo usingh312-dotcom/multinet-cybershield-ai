@@ -3,13 +3,52 @@ import type {
   BackendTrafficInterface,
   BackendTrafficSample,
   BackendTrafficSnapshot,
+  BackendWanPath,
   LocalProxyTelemetry,
+  ReliabilitySettings,
 } from "../api";
 import { hasUsableIpv4, isPhysicalAdapterCandidate, isPhoneUsbAdapter, isWifiAdapter } from "./connectionLabels";
 
 export const BOOST_TRAFFIC_ACTIVE_WINDOW_MS = 30_000;
 export const MIN_LINK_ACTIVE_BPS = 50_000;
 export const FEATURE_DOWNLOAD_MANAGER = false;
+export const PHONE_LIMIT_PROMPT_STORAGE_KEY = "multinet.phoneLimitPromptChoice";
+
+export type PhoneLimitPromptChoice = "no-limit" | `limit:${number}`;
+
+export function readRememberedPhoneLimitChoice(): PhoneLimitPromptChoice | null {
+  try {
+    const raw = window.localStorage.getItem(PHONE_LIMIT_PROMPT_STORAGE_KEY);
+    if (raw === "no-limit") return "no-limit";
+    if (raw && raw.startsWith("limit:")) {
+      const mib = Number(raw.slice("limit:".length));
+      if (Number.isFinite(mib) && mib > 0) {
+        return `limit:${Math.round(mib)}`;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveRememberedPhoneLimitChoice(choice: PhoneLimitPromptChoice): void {
+  try {
+    window.localStorage.setItem(PHONE_LIMIT_PROMPT_STORAGE_KEY, choice);
+  } catch {
+    // Ignore storage unavailability cleanly.
+  }
+}
+
+export function shouldPromptPhoneLimitOnBoostOn(params: {
+  hasPhoneLink: boolean;
+  reliability: ReliabilitySettings | null;
+  rememberedChoice: PhoneLimitPromptChoice | null;
+}): boolean {
+  if (!params.hasPhoneLink || !params.reliability) return false;
+  if (params.reliability.phoneDailyLimitMib > 0) return false;
+  return params.rememberedChoice === null;
+}
 
 export type HomeBoostTone = "error" | "neutral" | "ready" | "boosted";
 
@@ -38,9 +77,11 @@ export type HomeConnectionLinkView = {
   statusText: string;
   helperText: string | null;
   connected: boolean;
+  isPhoneLink: boolean;
   liveBps: number | null;
   liveMbpsText: string | null;
   usageSharePct: number | null;
+  latencyMs: number | null;
 };
 
 export type SparklinePoint = {
@@ -176,13 +217,32 @@ function entryTotalBps(entry: BackendTrafficInterface | undefined): number | nul
   return (entry.rxBps ?? 0) + (entry.txBps ?? 0);
 }
 
+function findWanPathForAdapter(
+  iface: BackendInterface | undefined,
+  wanPaths: BackendWanPath[],
+): BackendWanPath | undefined {
+  if (!iface) return undefined;
+  return (
+    wanPaths.find((entry) => entry.interfaceId === iface.id) ??
+    wanPaths.find((entry) => entry.interfaceIndex === iface.interfaceIndex)
+  );
+}
+
+function probedLatencyMs(wanPath: BackendWanPath | undefined): number | null {
+  if (!wanPath) return null;
+  if (!wanPath.lastHealthCheckMs || wanPath.lastHealthCheckMs <= 0) return null;
+  if (!Number.isFinite(wanPath.rttMs) || wanPath.rttMs <= 0) return null;
+  return Math.round(wanPath.rttMs);
+}
+
 /**
- * Builds per-link connection rows backed strictly by existing adapter inventory and traffic snapshot data.
- * Hides per-link speeds/bars whenever real sampler numbers are unavailable.
+ * Builds per-link connection rows backed strictly by existing adapter inventory, traffic snapshot,
+ * and cached probe data. Hides per-link speeds, shares, or latencies whenever unavailable.
  */
 export function buildHomeConnectionLinks(
   interfaces: BackendInterface[],
   snapshot: BackendTrafficSnapshot | null,
+  wanPaths: BackendWanPath[] = [],
 ): HomeConnectionLinkView[] {
   const candidates = interfaces.filter(isPhysicalAdapterCandidate);
   const connected = candidates.filter((iface) => iface.isUp && hasUsableIpv4(iface));
@@ -200,6 +260,8 @@ export function buildHomeConnectionLinks(
 
   const wifiBps = wifiConnected ? entryTotalBps(findTrafficForAdapter(wifiAdapter, trafficInterfaces)) : null;
   const secondBps = secondConnected ? entryTotalBps(findTrafficForAdapter(secondAdapter, trafficInterfaces)) : null;
+  const wifiLatencyMs = wifiConnected ? probedLatencyMs(findWanPathForAdapter(wifiAdapter, wanPaths)) : null;
+  const secondLatencyMs = secondConnected ? probedLatencyMs(findWanPathForAdapter(secondAdapter, wanPaths)) : null;
 
   const snapshotPhysicalTotal =
     snapshot && (snapshot.physicalRxBps !== null || snapshot.physicalTxBps !== null)
@@ -213,7 +275,7 @@ export function buildHomeConnectionLinks(
   const sharePctFor = (bps: number | null): number | null => {
     if (bps === null) return null;
     if (denominatorBps <= MIN_LINK_ACTIVE_BPS || bps <= 0) return 0;
-    return Math.min(100, Math.max(2, Math.round((bps / denominatorBps) * 100)));
+    return Math.min(100, Math.round((bps / denominatorBps) * 100));
   };
 
   return [
@@ -223,9 +285,11 @@ export function buildHomeConnectionLinks(
       statusText: wifiConnected ? "Wi-Fi - connected" : "Wi-Fi - not connected",
       helperText: null,
       connected: wifiConnected,
+      isPhoneLink: false,
       liveBps: wifiBps,
       liveMbpsText: wifiBps !== null ? `${(wifiBps / 1_000_000).toFixed(1)} Mbps` : null,
       usageSharePct: wifiConnected ? sharePctFor(wifiBps) : null,
+      latencyMs: wifiLatencyMs,
     },
     {
       id: "phone-usb",
@@ -239,9 +303,11 @@ export function buildHomeConnectionLinks(
         ? null
         : "Plug in your phone with a USB cable and turn on USB tethering.",
       connected: secondConnected,
+      isPhoneLink: Boolean(phoneUsbAdapter),
       liveBps: secondBps,
       liveMbpsText: secondBps !== null ? `${(secondBps / 1_000_000).toFixed(1)} Mbps` : null,
       usageSharePct: secondConnected ? sharePctFor(secondBps) : null,
+      latencyMs: secondLatencyMs,
     },
   ];
 }

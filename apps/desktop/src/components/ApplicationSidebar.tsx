@@ -7,6 +7,7 @@ import {
 } from "../store/appStore";
 import { useSystemStore } from "../store/systemStore";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
+import { useDownloadsStore } from "../store/downloadsStore";
 import { cn } from "../lib/cn";
 import {
   IconAnalytics,
@@ -14,6 +15,7 @@ import {
   IconCheck,
   IconChevronDown,
   IconCopilot,
+  IconDownload,
   IconNetworkManager,
   IconOverview,
   IconPanelLeft,
@@ -29,6 +31,7 @@ import type { ReactNode } from "react";
 
 const simpleIcons: Record<string, (p: { size?: number; className?: string }) => ReactNode> = {
   home: IconOverview,
+  downloads: IconDownload,
   boost: IconBonding,
   protection: IconShield,
   settings: IconSettings,
@@ -70,6 +73,7 @@ export function ApplicationSidebar() {
   const { active, setActive, sidebarCollapsed, toggleSidebar } = useAppStore();
   const { foundation, database, error, loading } = useSystemStore();
   const showAdvancedTools = useDiagnosticsStore((s) => s.showAdvancedTools);
+  const activeDownloadsCount = useDownloadsStore((s) => s.summary?.activeCount ?? 0);
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
 
   const isAdvancedRoute = advancedNavItems.some((item) => item.id === active);
@@ -131,6 +135,11 @@ export function ApplicationSidebar() {
                     </span>
                   )}
                   {!sidebarCollapsed && <span className="truncate">{entry.label}</span>}
+                  {!sidebarCollapsed && entry.id === "downloads" && activeDownloadsCount > 0 && (
+                    <span className="ml-auto rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-700 tabular-nums">
+                      {activeDownloadsCount}
+                    </span>
+                  )}
                 </button>
               </li>
             );

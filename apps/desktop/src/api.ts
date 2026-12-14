@@ -937,6 +937,288 @@ export async function resetPhoneDataUsage(
   });
 }
 
+// =========================================================================
+// NM-08.X1: Intelligent Multi-Link Download Manager Contracts
+// =========================================================================
+
+export type DownloadStatus =
+  | "probing"
+  | "queued"
+  | "downloading"
+  | "paused"
+  | "waiting_for_network"
+  | "waiting_for_budget"
+  | "verifying"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type SegmentState = "pending" | "active" | "completed" | "failed";
+
+export type LinkPolicy = "balanced" | "max_speed" | "save_phone_data";
+
+export type DownloadProbeResult = {
+  urlRedacted: string;
+  finalUrlRedacted: string;
+  fileName: string;
+  fileExt: string | null;
+  contentLength: number | null;
+  rangeSupported: boolean;
+  etag: string | null;
+  lastModified: string | null;
+  contentType: string | null;
+  estimatedSegments: number;
+  requiresOver1gbConfirm: boolean;
+};
+
+export type DownloadSegmentRecord = {
+  downloadId: string;
+  segmentIndex: number;
+  startByte: number;
+  endByte: number | null;
+  downloadedBytes: number;
+  state: SegmentState;
+  assignedAdapter: string | null;
+  retryCount: number;
+  lastError: string | null;
+  updatedAt: string;
+};
+
+export type DownloadRecord = {
+  id: string;
+  urlRedacted: string;
+  finalUrlRedacted: string | null;
+  fileName: string;
+  fileExt: string | null;
+  destDir: string;
+  destPath: string;
+  partPath: string;
+  expectedSha256: string | null;
+  verifiedSha256: string | null;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  wifiBytes: number;
+  phoneBytes: number;
+  wifiBps: number;
+  phoneBps: number;
+  activeWifiConnections: number;
+  activePhoneConnections: number;
+  rangeSupported: boolean;
+  etag: string | null;
+  lastModified: string | null;
+  contentType: string | null;
+  status: DownloadStatus;
+  linkPolicy: LinkPolicy;
+  segmentSizeBytes: number;
+  maxConnectionsPerLink: number;
+  speedLimitBps: number;
+  allowPhoneOver1gb: boolean;
+  errorCode: string | null;
+  errorMessage: string | null;
+  speedBps: number;
+  etaSeconds: number | null;
+  progressPct: number;
+  segmentsTotal: number;
+  segmentsCompleted: number;
+  createdAt: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  updatedAt: string;
+};
+
+export type DownloadSpeedSample = {
+  sampledAt: string;
+  totalBps: number;
+  wifiBps: number;
+  phoneBps: number;
+};
+
+export type DownloadEventLog = {
+  eventType: string;
+  message: string;
+  metadataJson: string | null;
+  createdAt: string;
+};
+
+export type DownloadDetail = {
+  download: DownloadRecord;
+  segments: DownloadSegmentRecord[];
+  recentSamples: DownloadSpeedSample[];
+  recentEvents: DownloadEventLog[];
+};
+
+export type PhoneBudgetState = {
+  dailyUsedBytes: number;
+  monthlyUsedBytes: number;
+  reservedBytes: number;
+  dailyLimitMib: number;
+  monthlyLimitMib: number;
+  usagePct: number;
+  warn80: boolean;
+  blocked100: boolean;
+  remainingBytes: number | null;
+};
+
+export type DownloadSummary = {
+  activeCount: number;
+  queuedCount: number;
+  pausedCount: number;
+  completedCount: number;
+  failedCount: number;
+  totalSpeedBps: number;
+  wifiSpeedBps: number;
+  phoneSpeedBps: number;
+  primaryActiveFile: string | null;
+  primaryActiveProgressPct: number | null;
+  phoneBudget: PhoneBudgetState;
+};
+
+export type DownloadSettings = {
+  defaultDir: string;
+  defaultConnectionsPerLink: number;
+  globalMaxConcurrentConnections: number;
+  maxConcurrentDownloads: number;
+  segmentSizeBytes: number;
+  defaultLinkPolicy: LinkPolicy;
+  speedLimitBps: number;
+  phoneOver1gbConfirm: boolean;
+  updatedAt: string;
+};
+
+export type UpdateDownloadSettingsRequest = {
+  defaultDir?: string;
+  defaultConnectionsPerLink?: number;
+  globalMaxConcurrentConnections?: number;
+  maxConcurrentDownloads?: number;
+  segmentSizeBytes?: number;
+  defaultLinkPolicy?: LinkPolicy;
+  speedLimitBps?: number;
+  phoneOver1gbConfirm?: boolean;
+};
+
+export type AddDownloadRequest = {
+  url: string;
+  destDir?: string;
+  fileName?: string;
+  expectedSha256?: string;
+  linkPolicy?: LinkPolicy;
+  connectionsPerLink?: number;
+  segmentSizeBytes?: number;
+  speedLimitBps?: number;
+  allowPhoneOver1gb?: boolean;
+  startImmediately?: boolean;
+};
+
+export type IntegrityVerificationResult = {
+  downloadId: string;
+  computedSha256: string;
+  expectedSha256: string | null;
+  matched: boolean | null;
+};
+
+export async function probeDownloadUrl(url: string): Promise<DownloadProbeResult> {
+  return invokeNative<DownloadProbeResult>("probe_download_url", { url });
+}
+
+export async function addDownload(request: AddDownloadRequest): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("add_download", { request });
+}
+
+export async function listDownloads(filter?: {
+  status?: string;
+  search?: string;
+}): Promise<DownloadRecord[]> {
+  return invokeNative<DownloadRecord[]>("list_downloads", { filter: filter ?? null });
+}
+
+export async function getDownloadDetail(downloadId: string): Promise<DownloadDetail> {
+  return invokeNative<DownloadDetail>("get_download_detail", { downloadId });
+}
+
+export async function getDownloadSummary(): Promise<DownloadSummary> {
+  return invokeNative<DownloadSummary>("get_download_summary");
+}
+
+export async function pauseDownload(downloadId: string): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("pause_download", { downloadId });
+}
+
+export async function resumeDownload(downloadId: string): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("resume_download", { downloadId });
+}
+
+export async function cancelDownload(
+  downloadId: string,
+  deletePartial = false,
+): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("cancel_download", { downloadId, deletePartial });
+}
+
+export async function retryDownload(downloadId: string): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("retry_download", { downloadId });
+}
+
+export async function removeDownloadRecord(
+  downloadId: string,
+  deleteFiles = false,
+): Promise<boolean> {
+  return invokeNative<boolean>("remove_download_record", { downloadId, deleteFiles });
+}
+
+export async function pauseAllDownloads(): Promise<DownloadRecord[]> {
+  return invokeNative<DownloadRecord[]>("pause_all_downloads");
+}
+
+export async function resumeAllDownloads(): Promise<DownloadRecord[]> {
+  return invokeNative<DownloadRecord[]>("resume_all_downloads");
+}
+
+export async function clearCompletedDownloads(): Promise<number> {
+  return invokeNative<number>("clear_completed_downloads");
+}
+
+export async function setDownloadSpeedLimit(
+  downloadId: string,
+  bytesPerSec: number,
+): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("set_download_speed_limit", { downloadId, bytesPerSec });
+}
+
+export async function setDownloadLinkPolicy(
+  downloadId: string,
+  policy: LinkPolicy,
+): Promise<DownloadRecord> {
+  return invokeNative<DownloadRecord>("set_download_link_policy", { downloadId, policy });
+}
+
+export async function getDownloadSettings(): Promise<DownloadSettings> {
+  return invokeNative<DownloadSettings>("get_download_settings");
+}
+
+export async function updateDownloadSettings(
+  settings: UpdateDownloadSettingsRequest,
+): Promise<DownloadSettings> {
+  return invokeNative<DownloadSettings>("update_download_settings", { settings });
+}
+
+export async function verifyDownloadChecksum(
+  downloadId: string,
+  expectedSha256?: string,
+): Promise<IntegrityVerificationResult> {
+  return invokeNative<IntegrityVerificationResult>("verify_download_checksum", {
+    downloadId,
+    expectedSha256: expectedSha256 ?? null,
+  });
+}
+
+export async function openDownloadFolder(downloadId: string): Promise<void> {
+  return invokeNative<void>("open_download_folder", { downloadId });
+}
+
+export async function openDownloadFile(downloadId: string): Promise<void> {
+  return invokeNative<void>("open_download_file", { downloadId });
+}
+
 export async function clearBoostPause(): Promise<void> {
   return invokeNative<void>("clear_boost_pause");
 }

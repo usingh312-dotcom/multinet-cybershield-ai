@@ -111,3 +111,6 @@ export const IconWifi = (p: IconProps) => (
 export const IconX = (p: IconProps) => (
   <Svg {...p}><path d="M6 6l12 12M18 6 6 18" /></Svg>
 );
+export const IconDownload = (p: IconProps) => (
+  <Svg {...p}><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5" /><path d="M4.5 16.5v2a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-2" /></Svg>
+);

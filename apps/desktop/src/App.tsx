@@ -8,6 +8,7 @@ import { EmptyState } from "./components/ui/feedback";
 import { IconDatabase } from "./components/ui/icons";
 import OverviewPage from "./pages/Overview";
 import HomePage from "./pages/Home";
+import DownloadsPage from "./pages/Downloads";
 import BoostPage from "./pages/Boost";
 import ProtectionPage from "./pages/Protection";
 
@@ -63,6 +64,7 @@ export default function App() {
     <AppLayout>
       <Suspense fallback={<PageFallback />}>
         {active === "home" ? <HomePage />
+          : active === "downloads" ? <DownloadsPage />
           : active === "boost" ? <BoostPage />
           : active === "protection" ? <ProtectionPage />
           : active === "overview" ? <OverviewPage />

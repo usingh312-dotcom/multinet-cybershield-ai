@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 export type NavId =
-  | "home" | "boost" | "protection"
+  | "home" | "downloads" | "boost" | "protection"
   | "overview" | "network-manager" | "internet-bonding" | "traffic-analytics" | "speed-test" | "benchmark-lab"
   | "security-overview" | "threat-detection" | "threat-intelligence" | "endpoint-security" | "dns-protection"
   | "ai-firewall" | "incident-response" | "security-reports" | "ai-copilot" | "settings";
@@ -10,7 +10,7 @@ export type NavId =
 export type NavParentId = "advanced" | "diagnostics" | "security-center" | "incidents-reports";
 export type SidebarEntryId = NavId | NavParentId;
 
-const SIMPLE_ROUTE_IDS = new Set<NavId>(["home", "boost", "protection", "settings"]);
+const SIMPLE_ROUTE_IDS = new Set<NavId>(["home", "downloads", "boost", "protection", "settings"]);
 
 export function isSimpleRoute(id: NavId): boolean {
   return SIMPLE_ROUTE_IDS.has(id);
@@ -85,6 +85,7 @@ export const sidebarSections: SidebarSection[] = [
 
 export const simpleNavItems: { id: NavId; label: string }[] = [
   { id: "home", label: "Home" },
+  { id: "downloads", label: "Downloads" },
   { id: "boost", label: "Boost" },
   { id: "protection", label: "Protection" },
   { id: "settings", label: "Settings" }
@@ -105,6 +106,7 @@ export const advancedNavItems: NavChild[] = [
 /** Flat route list retained for page titles, breadcrumbs and deep links. */
 export const navItems: { id: NavId; label: string; group: string }[] = [
   { id: "home", label: "Home", group: "" },
+  { id: "downloads", label: "Downloads", group: "" },
   { id: "boost", label: "Boost", group: "" },
   { id: "protection", label: "Protection", group: "" },
   { id: "overview", label: "Network Overview", group: "Advanced" },

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  getDownloadSummary,
   getLocalProxyStatus,
   getReliabilitySettings,
   getSystemProxyStatus,
@@ -14,6 +15,7 @@ import {
   type BackendTrafficSample,
   type BackendTrafficSnapshot,
   type BackendWanPath,
+  type DownloadSummary,
   type LocalProxyTelemetry,
   type ReliabilitySettings,
   type SystemProxyStatus,
@@ -33,6 +35,7 @@ import {
 import { cn } from "../lib/cn";
 import { useAppStore } from "../store/appStore";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
+import { useDownloadsStore } from "../store/downloadsStore";
 import { useNativeRuntime } from "../store/systemStore";
 
 function formatMegabytes(mib: number): string {
@@ -114,6 +117,7 @@ export default function HomePage() {
   const [liveSparkPoints, setLiveSparkPoints] = useState<SparklinePoint[]>([]);
   const [systemProxyStatus, setSystemProxyStatus] = useState<SystemProxyStatus | null>(null);
   const [reliability, setReliability] = useState<ReliabilitySettings | null>(null);
+  const [downloadSummary, setDownloadSummary] = useState<DownloadSummary | null>(null);
   const [initialLoading, setInitialLoading] = useState<boolean>(nativeRuntime);
   const [lastBoostTrafficAtMs, setLastBoostTrafficAtMs] = useState<number | null>(null);
   const [showPhoneLimitPrompt, setShowPhoneLimitPrompt] = useState(false);
@@ -133,7 +137,7 @@ export default function HomePage() {
     }
 
     const nowMs = Date.now();
-    const [ifRes, wanRes, proxyRes, snapRes, histRes, sysRes, relRes] = await Promise.allSettled([
+    const [ifRes, wanRes, proxyRes, snapRes, histRes, sysRes, relRes, dlRes] = await Promise.allSettled([
       listNetworkInterfaces(),
       listWanPaths(),
       getLocalProxyStatus(),
@@ -141,6 +145,7 @@ export default function HomePage() {
       getTrafficHistory(null, 60),
       getSystemProxyStatus(),
       getReliabilitySettings(),
+      getDownloadSummary(),
     ]);
 
     if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
@@ -197,6 +202,11 @@ export default function HomePage() {
 
     if (relRes.status === "fulfilled" && relRes.value) {
       setReliability(relRes.value);
+    }
+
+    if (dlRes.status === "fulfilled" && dlRes.value) {
+      setDownloadSummary(dlRes.value);
+      useDownloadsStore.setState({ summary: dlRes.value });
     }
 
     setInitialLoading(false);
@@ -789,24 +799,56 @@ export default function HomePage() {
           </div>
         )}
 
-        {/* Downloads Card (Feature-flagged) */}
+        {/* Downloads Card */}
         <div className="flex min-h-[156px] flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <div>
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-500">
                 Downloads
               </h2>
-              {!FEATURE_DOWNLOAD_MANAGER && (
+              {FEATURE_DOWNLOAD_MANAGER && downloadSummary && downloadSummary.activeCount > 0 ? (
+                <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-xs font-semibold text-blue-800 tabular-nums">
+                  {(downloadSummary.totalSpeedBps / 1_000_000).toFixed(1)} Mbps
+                </span>
+              ) : !FEATURE_DOWNLOAD_MANAGER ? (
                 <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600">
                   Coming soon
                 </span>
-              )}
+              ) : null}
             </div>
 
             {FEATURE_DOWNLOAD_MANAGER ? (
-              <p className="mt-3 text-sm text-slate-600">
-                Download acceleration is enabled.
-              </p>
+              downloadSummary && downloadSummary.activeCount > 0 ? (
+                <div className="mt-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-sm font-semibold text-slate-900">
+                    <span className="truncate">
+                      {downloadSummary.primaryActiveFile ?? `${downloadSummary.activeCount} active`}
+                    </span>
+                    <span className="shrink-0 tabular-nums text-xs text-slate-600">
+                      {(downloadSummary.primaryActiveProgressPct ?? 0).toFixed(0)}%
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className="h-full rounded-full bg-blue-600"
+                      style={{ width: `${Math.min(100, downloadSummary.primaryActiveProgressPct ?? 0)}%` }}
+                    />
+                  </div>
+                  <p className="text-xs text-slate-500 tabular-nums">
+                    {downloadSummary.activeCount} active · {downloadSummary.queuedCount} queued ·{" "}
+                    {downloadSummary.completedCount} completed
+                  </p>
+                </div>
+              ) : (
+                <div className="mt-3">
+                  <p className="text-base font-medium text-slate-800">No active downloads</p>
+                  <p className="mt-1 text-sm text-slate-500 tabular-nums">
+                    {downloadSummary && (downloadSummary.queuedCount > 0 || downloadSummary.completedCount > 0)
+                      ? `${downloadSummary.queuedCount} queued · ${downloadSummary.completedCount} completed`
+                      : "Split large files across your connections and resume anytime."}
+                  </p>
+                </div>
+              )
             ) : (
               <>
                 <p className="mt-3 text-base font-medium text-slate-800">
@@ -819,9 +861,25 @@ export default function HomePage() {
             )}
           </div>
 
-          <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            Until the built-in manager arrives, apps that use Boost can still download over both links.
-          </p>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
+            <button
+              type="button"
+              onClick={() => {
+                useDownloadsStore.getState().setAddModalOpen(true);
+                setActive("downloads");
+              }}
+              className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+            >
+              Add download
+            </button>
+            <button
+              type="button"
+              onClick={() => setActive("downloads")}
+              className="text-xs font-semibold text-blue-700 hover:underline"
+            >
+              Open Downloads →
+            </button>
+          </div>
         </div>
 
         {/* Quick Actions Card */}

@@ -284,11 +284,9 @@ describe("NM-08.UX2 Home screen honest status and layout", () => {
     expect(screen.getByText(/Peak \(last 60 s\)/i)).toBeInTheDocument();
     expect(screen.getByText("Wi-Fi 0.0 Mbps · Phone (USB) 0.0 Mbps")).toBeInTheDocument();
     expect(screen.getAllByText("0% share of traffic").length).toBe(2);
-    expect(
-      screen.getByText(
-        "Until the built-in manager arrives, apps that use Boost can still download over both links.",
-      ),
-    ).toBeInTheDocument();
+    expect(screen.getByText("No active downloads")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add download" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open Downloads →" })).toBeInTheDocument();
     expect(screen.queryByText("Phone data today")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Set a limit" })).toBeInTheDocument();
     expect(screen.getByText("DNS protection")).toBeInTheDocument();

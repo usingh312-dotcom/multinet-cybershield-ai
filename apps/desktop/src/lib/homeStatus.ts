@@ -11,7 +11,7 @@ import { hasUsableIpv4, isPhysicalAdapterCandidate, isPhoneUsbAdapter, isWifiAda
 
 export const BOOST_TRAFFIC_ACTIVE_WINDOW_MS = 30_000;
 export const MIN_LINK_ACTIVE_BPS = 50_000;
-export const FEATURE_DOWNLOAD_MANAGER = false;
+export const FEATURE_DOWNLOAD_MANAGER = true;
 export const PHONE_LIMIT_PROMPT_STORAGE_KEY = "multinet.phoneLimitPromptChoice";
 
 export type PhoneLimitPromptChoice = "no-limit" | `limit:${number}`;

@@ -11,7 +11,7 @@
 //!    plus 1 short `<= 100 MiB` mobile run only if a phone/USB adapter is physically connected.
 
 use bonding_engine::local_proxy::{
-    is_phone_tethered_path, LocalProxyConfig, LocalProxyServer, ReliabilitySettings,
+    is_phone_tethered_path, AffinityMode, LocalProxyConfig, LocalProxyServer, ReliabilitySettings,
 };
 use bonding_engine::wan_registry::{WanPathRecord, WanPathRegistry, WanPolicy};
 use bonding_engine::PathHealth;
@@ -44,15 +44,18 @@ enum SuiteMode {
     KillPath,
     Soak,
     Upload,
+    R1bRegression,
 }
 
 struct CliConfig {
     suite: SuiteMode,
     transfer_bytes: u64,
+    repeats: usize,
     workers: usize,
     kill_path_bytes: u64,
     soak_secs: u64,
     upload_rounds: usize,
+    regression_secs: u64,
     output_dir: PathBuf,
 }
 
@@ -61,10 +64,12 @@ impl Default for CliConfig {
         Self {
             suite: SuiteMode::All,
             transfer_bytes: DEFAULT_TRANSFER_BYTES,
+            repeats: 1,
             workers: 8,
             kill_path_bytes: DEFAULT_KILL_PATH_BYTES,
             soak_secs: DEFAULT_SOAK_SECS,
             upload_rounds: 3,
+            regression_secs: 60,
             output_dir: PathBuf::from("bench_results/r1"),
         }
     }
@@ -90,8 +95,23 @@ fn parse_cli() -> Result<CliConfig, String> {
                     "kill" => SuiteMode::KillPath,
                     "soak" => SuiteMode::Soak,
                     "upload" => SuiteMode::Upload,
+                    "r1b-regression" => SuiteMode::R1bRegression,
                     other => return Err(format!("unknown --suite value: {other}")),
                 };
+                i += 2;
+            }
+            "--repeats" => {
+                cfg.repeats = next_val(i)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --repeats: {e}"))?
+                    .max(1);
+                i += 2;
+            }
+            "--regression-secs" => {
+                cfg.regression_secs = next_val(i)?
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --regression-secs: {e}"))?
+                    .max(5);
                 i += 2;
             }
             "--transfer-bytes" => {
@@ -1314,12 +1334,316 @@ async fn run_real_upload_benchmark(rounds: usize) -> Vec<UploadBenchmarkCell> {
 
 #[derive(Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RegressionTrialRow {
+    mode: String,
+    round: usize,
+    elapsed_secs: f64,
+    total_bytes: u64,
+    mbps: f64,
+    path_a_bytes: u64,
+    path_b_bytes: u64,
+    boost_paused: bool,
+    errors: usize,
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RegressionComparisonSummary {
+    trials_per_mode: usize,
+    secs_per_trial: u64,
+    workers: usize,
+    path_a_cap_mbps: f64,
+    path_b_cap_mbps: f64,
+    pre_r1_median_mbps: f64,
+    r1b_smart_median_mbps: f64,
+    delta_pct: f64,
+    within_5_pct: bool,
+    trials: Vec<RegressionTrialRow>,
+}
+
+/// Starts a two-path shared-pacer HTTP server where `127.0.0.1` shares `cap_a_bps` aggregate
+/// capacity and `127.0.0.2` shares `cap_b_bps` aggregate capacity across any number of workers.
+async fn start_shared_pacer_server(
+    cap_a_bps: u64,
+    cap_b_bps: u64,
+) -> Result<(SocketAddr, broadcast::Sender<()>), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind shared pacer server failed: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let (stop_tx, _) = broadcast::channel::<()>(4);
+    let mut stop_rx = stop_tx.subscribe();
+
+    let pacer_a = Arc::new(Mutex::new(Instant::now()));
+    let pacer_b = Arc::new(Mutex::new(Instant::now()));
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = stop_rx.recv() => break,
+                res = listener.accept() => {
+                    let Ok((stream, peer_addr)) = res else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let peer_ip = peer_addr.ip();
+                    let (pacer, cap_bps) = if peer_ip == IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)) {
+                        (Arc::clone(&pacer_b), cap_b_bps)
+                    } else {
+                        (Arc::clone(&pacer_a), cap_a_bps)
+                    };
+                    tokio::spawn(async move {
+                        let (rd, mut wr) = stream.into_split();
+                        let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, rd);
+                        loop {
+                            let Ok(Some((req_line, _headers))) = read_http_head(&mut reader).await else {
+                                break;
+                            };
+                            let target = req_line.split_whitespace().nth(1).unwrap_or("/");
+                            let segs: Vec<&str> = target.trim_start_matches('/').split('/').collect();
+                            let total_len: u64 = segs.get(2).and_then(|s| s.parse().ok()).unwrap_or(2_097_152);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: keep-alive\r\n\r\n"
+                            );
+                            if wr.write_all(hdr.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let buf = vec![0xA5u8; 32_768];
+                            let mut remaining = total_len;
+                            while remaining > 0 {
+                                let chunk = (remaining as usize).min(buf.len());
+                                if cap_bps > 0 {
+                                    let slot_dur = Duration::from_secs_f64((chunk as f64 * 8.0) / cap_bps as f64);
+                                    let wait_until = {
+                                        let mut next = pacer.lock().await;
+                                        let now = Instant::now();
+                                        let base = if *next < now { now } else { *next };
+                                        let scheduled = base + slot_dur;
+                                        *next = scheduled;
+                                        scheduled
+                                    };
+                                    let now = Instant::now();
+                                    if wait_until > now {
+                                        tokio::time::sleep(wait_until - now).await;
+                                    }
+                                }
+                                if wr.write_all(&buf[..chunk]).await.is_err() {
+                                    return;
+                                }
+                                remaining -= chunk as u64;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok((addr, stop_tx))
+}
+
+async fn run_r1b_regression_benchmark(
+    rounds: usize,
+    secs_per_trial: u64,
+    workers: usize,
+) -> Result<RegressionComparisonSummary, String> {
+    let cap_a_bps = 38_000_000u64;
+    let cap_b_bps = 12_000_000u64;
+    let (server_addr, stop_server) = start_shared_pacer_server(cap_a_bps, cap_b_bps).await?;
+
+    let mut reg = WanPathRegistry::new();
+    let mut pa = make_loopback_path("local-a", "Loopback A (38M)", [127, 0, 0, 1], false);
+    pa.rtt_ms = 12.0;
+    let mut pb = make_loopback_path("local-b", "Loopback B (12M)", [127, 0, 0, 2], true);
+    pb.rtt_ms = 32.0;
+    reg.insert_path_record(pa);
+    reg.insert_path_record(pb);
+
+    let proxy = Arc::new(LocalProxyServer::new(
+        LocalProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(5),
+            idle_timeout: Duration::from_secs(30),
+            max_consecutive_failures: 3,
+            health_probe_interval: Duration::from_secs(60),
+            auto_discovery: false,
+        },
+        Arc::new(Mutex::new(reg)),
+    ));
+    proxy.start().await?;
+    let proxy_addr = proxy.bound_addr().await;
+
+    let mut trials = Vec::new();
+    let mut pre_r1_mbps_list = Vec::new();
+    let mut r1b_mbps_list = Vec::new();
+    let chunk_size = 1_048_576u64; // 1 MiB requests against same endpoint continuously for 60s
+
+    for round in 1..=rounds {
+        let pair: [(&str, AffinityMode); 2] = if round % 2 == 1 {
+            [
+                ("pre_r1_off", AffinityMode::Off),
+                ("r1b_smart_n2", AffinityMode::Smart),
+            ]
+        } else {
+            [
+                ("r1b_smart_n2", AffinityMode::Smart),
+                ("pre_r1_off", AffinityMode::Off),
+            ]
+        };
+
+        for (label, aff_mode) in pair {
+            proxy.reset_scheduler_state_for_benchmark().await;
+            proxy
+                .set_reliability_settings(ReliabilitySettings {
+                    safe_sites_wifi_only: true,
+                    affinity_mode: aff_mode,
+                    affinity_smart_max_flows: 2,
+                    affinity_window_secs: 300,
+                    ..Default::default()
+                })
+                .await;
+
+            let before = proxy.snapshot_telemetry().await;
+            let before_a = before.per_path_rx_bytes.get("local-a").copied().unwrap_or(0);
+            let before_b = before.per_path_rx_bytes.get("local-b").copied().unwrap_or(0);
+
+            let deadline = Instant::now() + Duration::from_secs(secs_per_trial);
+            let t0 = Instant::now();
+            let err_cnt = Arc::new(AtomicUsize::new(0));
+            let mut handles = Vec::with_capacity(workers);
+
+            for w in 0..workers {
+                let err_ref = Arc::clone(&err_cnt);
+                handles.push(tokio::spawn(async move {
+                    let mut worker_bytes = 0u64;
+                    let mut buf = vec![0u8; 32_768];
+                    while Instant::now() < deadline {
+                        let Ok(stream) = open_proxy_http_tunnel(proxy_addr, server_addr).await else {
+                            err_ref.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            continue;
+                        };
+                        let (rd, mut wr) = stream.into_split();
+                        let mut reader = BufReader::with_capacity(IO_CHUNK_BYTES, rd);
+                        let req = format!(
+                            "GET /blob/{}/{chunk_size} HTTP/1.1\r\nHost: {server_addr}\r\nConnection: close\r\n\r\n",
+                            700 + w
+                        );
+                        if wr.write_all(req.as_bytes()).await.is_err() {
+                            err_ref.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if read_http_head(&mut reader).await.ok().flatten().is_none() {
+                            err_ref.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut rem = chunk_size;
+                        while rem > 0 {
+                            let to_read = (rem as usize).min(buf.len());
+                            match reader.read(&mut buf[..to_read]).await {
+                                Ok(0) | Err(_) => {
+                                    err_ref.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                Ok(n) => {
+                                    worker_bytes += n as u64;
+                                    rem -= n as u64;
+                                }
+                            }
+                        }
+                    }
+                    worker_bytes
+                }));
+            }
+
+            let mut total_bytes = 0u64;
+            for h in handles {
+                total_bytes += h.await.unwrap_or(0);
+            }
+            let elapsed = t0.elapsed().as_secs_f64();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let after = proxy.snapshot_telemetry().await;
+            let path_a_bytes = after
+                .per_path_rx_bytes
+                .get("local-a")
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(before_a);
+            let path_b_bytes = after
+                .per_path_rx_bytes
+                .get("local-b")
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(before_b);
+            let mbps = (total_bytes as f64 * 8.0) / elapsed.max(0.01) / 1_000_000.0;
+
+            if aff_mode == AffinityMode::Off {
+                pre_r1_mbps_list.push(mbps);
+            } else {
+                r1b_mbps_list.push(mbps);
+            }
+
+            println!(
+                "  R{round} [{label}]: {:.2} Mbps over {:.1}s ({} B; pathA={} B pathB={} B, paused={}, errs={})",
+                mbps,
+                elapsed,
+                total_bytes,
+                path_a_bytes,
+                path_b_bytes,
+                after.boost_paused,
+                err_cnt.load(Ordering::Relaxed)
+            );
+            trials.push(RegressionTrialRow {
+                mode: label.to_string(),
+                round,
+                elapsed_secs: elapsed,
+                total_bytes,
+                mbps,
+                path_a_bytes,
+                path_b_bytes,
+                boost_paused: after.boost_paused,
+                errors: err_cnt.load(Ordering::Relaxed),
+            });
+        }
+    }
+
+    proxy.stop();
+    let _ = stop_server.send(());
+
+    pre_r1_mbps_list.sort_by(|a, b| a.total_cmp(b));
+    r1b_mbps_list.sort_by(|a, b| a.total_cmp(b));
+    let pre_med = pre_r1_mbps_list[pre_r1_mbps_list.len() / 2];
+    let r1b_med = r1b_mbps_list[r1b_mbps_list.len() / 2];
+    let delta_pct = if pre_med > 0.0 {
+        ((r1b_med - pre_med) / pre_med) * 100.0
+    } else {
+        0.0
+    };
+
+    Ok(RegressionComparisonSummary {
+        trials_per_mode: rounds,
+        secs_per_trial,
+        workers,
+        path_a_cap_mbps: cap_a_bps as f64 / 1_000_000.0,
+        path_b_cap_mbps: cap_b_bps as f64 / 1_000_000.0,
+        pre_r1_median_mbps: pre_med,
+        r1b_smart_median_mbps: r1b_med,
+        delta_pct,
+        within_5_pct: delta_pct.abs() <= 5.0,
+        trials,
+    })
+}
+
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct FullSummary {
     local_50g_download: Option<LargeTransferResult>,
     local_50g_upload: Option<LargeTransferResult>,
+    #[serde(default)]
+    local_50g_repeat_runs: Vec<LargeTransferResult>,
     kill_one_path: Option<KillPathResult>,
     local_streaming_soak: Option<SoakResult>,
     real_upload_benchmarks: Vec<UploadBenchmarkCell>,
+    #[serde(default)]
+    r1b_regression: Option<RegressionComparisonSummary>,
 }
 
 #[tokio::main]
@@ -1344,43 +1668,57 @@ async fn main() {
             .unwrap_or(FullSummary {
                 local_50g_download: None,
                 local_50g_upload: None,
+                local_50g_repeat_runs: Vec::new(),
                 kill_one_path: None,
                 local_streaming_soak: None,
                 real_upload_benchmarks: Vec::new(),
+                r1b_regression: None,
             })
     } else {
         FullSummary {
             local_50g_download: None,
             local_50g_upload: None,
+            local_50g_repeat_runs: Vec::new(),
             kill_one_path: None,
             local_streaming_soak: None,
             real_upload_benchmarks: Vec::new(),
+            r1b_regression: None,
         }
     };
 
     if matches!(cfg.suite, SuiteMode::All | SuiteMode::Local50g) {
-        println!(
-            "=== [1/4] 50 GiB Download + Upload (bytes={}, workers={}) ===",
-            cfg.transfer_bytes, cfg.workers
-        );
-        match run_50gb_download_and_upload(cfg.transfer_bytes, cfg.workers).await {
-            Ok((dl, ul)) => {
-                println!(
-                    "  DL: {} bytes in {:.2}s ({:.1} Mbps), sha256_ok={}, rss={:.1}..{:.1} MiB, handles={}..{}, active_after={}",
-                    dl.total_bytes, dl.elapsed_secs, dl.throughput_mbps, dl.hash_verified,
-                    dl.min_rss_mb, dl.max_rss_mb, dl.start_handles, dl.end_handles, dl.active_flows_after
-                );
-                println!(
-                    "  UL: {} bytes in {:.2}s ({:.1} Mbps), sha256_ok={}, rss={:.1}..{:.1} MiB, handles={}..{}, active_after={}",
-                    ul.total_bytes, ul.elapsed_secs, ul.throughput_mbps, ul.hash_verified,
-                    ul.min_rss_mb, ul.max_rss_mb, ul.start_handles, ul.end_handles, ul.active_flows_after
-                );
-                summary.local_50g_download = Some(dl);
-                summary.local_50g_upload = Some(ul);
-            }
-            Err(e) => {
-                eprintln!("50 GiB test failed: {e}");
-                std::process::exit(1);
+        if cfg.repeats > 1 {
+            summary.local_50g_repeat_runs.clear();
+        }
+        for rep in 1..=cfg.repeats {
+            println!(
+                "=== [1/4] 50 GiB Download + Upload (run {}/{}, bytes={}, workers={}) ===",
+                rep, cfg.repeats, cfg.transfer_bytes, cfg.workers
+            );
+            match run_50gb_download_and_upload(cfg.transfer_bytes, cfg.workers).await {
+                Ok((dl, ul)) => {
+                    println!(
+                        "  DL#{rep}: {} bytes in {:.2}s ({:.1} Mbps), sha256_ok={}, rss={:.1}..{:.1} MiB, handles={}..{}, active_after={}",
+                        dl.total_bytes, dl.elapsed_secs, dl.throughput_mbps, dl.hash_verified,
+                        dl.min_rss_mb, dl.max_rss_mb, dl.start_handles, dl.end_handles, dl.active_flows_after
+                    );
+                    println!(
+                        "  UL#{rep}: {} bytes in {:.2}s ({:.1} Mbps), sha256_ok={}, rss={:.1}..{:.1} MiB, handles={}..{}, active_after={}",
+                        ul.total_bytes, ul.elapsed_secs, ul.throughput_mbps, ul.hash_verified,
+                        ul.min_rss_mb, ul.max_rss_mb, ul.start_handles, ul.end_handles, ul.active_flows_after
+                    );
+                    if cfg.repeats > 1 {
+                        summary.local_50g_repeat_runs.push(dl);
+                        summary.local_50g_repeat_runs.push(ul);
+                    } else {
+                        summary.local_50g_download = Some(dl);
+                        summary.local_50g_upload = Some(ul);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("50 GiB test failed: {e}");
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -1435,6 +1773,29 @@ async fn main() {
             );
         }
         summary.real_upload_benchmarks = cells;
+    }
+
+    if cfg.suite == SuiteMode::R1bRegression {
+        println!(
+            "=== [R1b] Multi-Conn Regression (3 trials x {}s, same endpoint, Pre-R1 Off vs R1b Smart) ===",
+            cfg.regression_secs
+        );
+        match run_r1b_regression_benchmark(3, cfg.regression_secs, cfg.workers).await {
+            Ok(reg_summary) => {
+                println!(
+                    "  R1b Summary: pre_r1_median={:.2} Mbps, r1b_smart_median={:.2} Mbps, delta={:+.2}%, within_5_pct={}",
+                    reg_summary.pre_r1_median_mbps,
+                    reg_summary.r1b_smart_median_mbps,
+                    reg_summary.delta_pct,
+                    reg_summary.within_5_pct
+                );
+                summary.r1b_regression = Some(reg_summary);
+            }
+            Err(e) => {
+                eprintln!("R1b regression failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let json = serde_json::to_string_pretty(&summary).unwrap();

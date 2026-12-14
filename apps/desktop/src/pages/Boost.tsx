@@ -220,11 +220,34 @@ export default function BoostPage() {
           </div>
         </div>
 
-        <p className="text-sm text-slate-500">
-          {usageProfile === "download"
-            ? "Focuses on top speed for downloads and large files."
-            : "Focuses on smooth video playback and calls."}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-100 pt-3">
+          <div className="space-y-0.5">
+            <div className="text-base font-semibold text-slate-900">Smooth video</div>
+            <p className="text-sm text-slate-500">
+              {usageProfile === "streaming"
+                ? "Optimized for smooth playback. Speed may be a bit lower than Download mode."
+                : "Focuses on top speed for downloads and large files."}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-label="Smooth video"
+            aria-checked={usageProfile === "streaming"}
+            disabled={!nativeRuntime || usageProfileSaving}
+            onClick={() =>
+              void handleSelectBestFor(usageProfile === "streaming" ? "download" : "streaming")
+            }
+            className={cn(
+              "inline-flex min-w-[84px] items-center justify-center rounded-2xl px-4 py-2 text-sm font-semibold transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-60",
+              usageProfile === "streaming"
+                ? "bg-blue-600 text-white shadow-sm"
+                : "border border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200"
+            )}
+          >
+            {usageProfile === "streaming" ? "ON" : "OFF"}
+          </button>
+        </div>
 
         <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-700">
           <div className="flex flex-wrap items-center justify-between gap-2">

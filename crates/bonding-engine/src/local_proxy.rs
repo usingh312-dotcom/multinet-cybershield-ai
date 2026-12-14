@@ -61,6 +61,21 @@ const STREAMING_EWMA_ALPHA: f64 = 0.35;
 const STREAMING_HOST_STICKY_SECS: u64 = 5;
 const STREAMING_HOST_STICKY_MAX_LOAD: usize = 4;
 
+// NM-08.X3 Streaming Accelerator tunables (default-off for UsageProfile::Download).
+/// Head-start (ms) given to the higher-scoring path before starting a staggered connect race
+/// on the fallback path when `UsageProfile::Streaming` is active.
+const STREAMING_CONNECT_RACE_STAGGER_MS: u64 = 75;
+/// Maximum pre-opened idle TCP connections retained per `(path_id, target_dest)` in Streaming mode.
+const STREAMING_WARM_POOL_MAX_PER_KEY: usize = 2;
+/// Bounded global cap across all keys in the Streaming warm pool.
+const STREAMING_WARM_POOL_MAX_TOTAL: usize = 24;
+/// Short TTL (seconds) before pre-opened idle TCP connections expire in the warm pool.
+const STREAMING_WARM_POOL_TTL_SECS: u64 = 25;
+/// Sliding window (seconds) for tracking per-path stalls and recent flow failures in Streaming mode.
+const STREAMING_STALL_WINDOW_SECS: u64 = 45;
+/// Connect duration (ms) above which a Streaming connect is recorded as a high-latency stall signal.
+const STREAMING_STALL_CONNECT_THRESHOLD_MS: f64 = 800.0;
+
 /// Default Mode A session affinity window per registrable domain (5 minutes).
 pub const DEFAULT_AFFINITY_WINDOW_SECS: u64 = 300;
 /// Maximum concurrent flows per domain pinned in `AffinityMode::Smart` before spilling to Adaptive.
@@ -588,6 +603,30 @@ pub struct LocalProxyTelemetry {
     /// Number of active registrable-domain affinity bindings inside the configured window.
     #[serde(default)]
     pub active_affinity_domains: usize,
+    /// NM-08.X3: Total Streaming connect races started across eligible paths.
+    #[serde(default)]
+    pub streaming_connect_races_total: u64,
+    /// NM-08.X3: Number of Streaming connect races where the staggered fallback completed first.
+    #[serde(default)]
+    pub streaming_connect_race_fallback_wins: u64,
+    /// NM-08.X3: Total Streaming flows served directly from the pre-opened TCP warm pool.
+    #[serde(default)]
+    pub streaming_warm_pool_hits_total: u64,
+    /// NM-08.X3: Total Streaming flows that missed the warm pool and opened a fresh TCP socket.
+    #[serde(default)]
+    pub streaming_warm_pool_misses_total: u64,
+    /// NM-08.X3: Current count of non-expired idle sockets held in the Streaming warm pool.
+    #[serde(default)]
+    pub streaming_warm_pool_size: usize,
+}
+
+#[derive(Debug)]
+struct WarmPooledSocket {
+    stream: TcpStream,
+    created_at: Instant,
+    bind_result: String,
+    setsockopt_result: Option<String>,
+    getsockopt_readback: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -731,6 +770,16 @@ struct ProxyState {
     phone_daily_used_bytes: u64,
     phone_monthly_used_bytes: u64,
     bypass_routed_flows: u64,
+    /// NM-08.X3 Streaming Accelerator warm TCP pool keyed by `(path_id, target_dest)`.
+    warm_pool: HashMap<(String, String), VecDeque<WarmPooledSocket>>,
+    /// NM-08.X3 Per-path recent stall timestamps (connect stalls or broken streams).
+    path_recent_stalls: HashMap<String, VecDeque<Instant>>,
+    /// NM-08.X3 Per-path recent flow outcomes `(timestamp, ok)` for packet-loss / error scoring.
+    path_recent_outcomes: HashMap<String, VecDeque<(Instant, bool)>>,
+    streaming_connect_races_total: u64,
+    streaming_connect_race_fallback_wins: u64,
+    streaming_warm_pool_hits_total: u64,
+    streaming_warm_pool_misses_total: u64,
 }
 
 impl ProxyState {
@@ -785,6 +834,13 @@ impl ProxyState {
             phone_daily_used_bytes: 0,
             phone_monthly_used_bytes: 0,
             bypass_routed_flows: 0,
+            warm_pool: HashMap::new(),
+            path_recent_stalls: HashMap::new(),
+            path_recent_outcomes: HashMap::new(),
+            streaming_connect_races_total: 0,
+            streaming_connect_race_fallback_wins: 0,
+            streaming_warm_pool_hits_total: 0,
+            streaming_warm_pool_misses_total: 0,
         }
     }
 
@@ -1357,6 +1413,187 @@ impl ProxyState {
             .insert(host.to_string(), (path_id.to_string(), Instant::now()));
     }
 
+    fn prune_warm_pool_at(&mut self, now: Instant) {
+        let ttl = Duration::from_secs(STREAMING_WARM_POOL_TTL_SECS);
+        self.warm_pool.retain(|_, q| {
+            q.retain(|entry| now.saturating_duration_since(entry.created_at) <= ttl);
+            !q.is_empty()
+        });
+    }
+
+    fn warm_pool_total_len(&self) -> usize {
+        self.warm_pool.values().map(|q| q.len()).sum()
+    }
+
+    fn warm_pool_key_len(&self, path_id: &str, target_dest: &str) -> usize {
+        self.warm_pool
+            .get(&(path_id.to_string(), target_dest.to_string()))
+            .map(|q| q.len())
+            .unwrap_or(0)
+    }
+
+    fn insert_warm_socket_at(
+        &mut self,
+        path_id: &str,
+        target_dest: &str,
+        entry: WarmPooledSocket,
+        now: Instant,
+    ) -> bool {
+        self.prune_warm_pool_at(now);
+        if self.warm_pool_total_len() >= STREAMING_WARM_POOL_MAX_TOTAL {
+            return false;
+        }
+        let key = (path_id.to_string(), target_dest.to_string());
+        let queue = self.warm_pool.entry(key).or_default();
+        if queue.len() >= STREAMING_WARM_POOL_MAX_PER_KEY {
+            return false;
+        }
+        queue.push_back(entry);
+        true
+    }
+
+    fn is_tcp_stream_alive(stream: &TcpStream) -> bool {
+        let mut probe = [0u8; 1];
+        match stream.try_read(&mut probe) {
+            // Peer has queued early shutdown or unexpected data before any client request.
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(_) => false,
+        }
+    }
+
+    fn pop_warm_socket_at(
+        &mut self,
+        path_id: &str,
+        target_dest: &str,
+        now: Instant,
+    ) -> Option<WarmPooledSocket> {
+        self.prune_warm_pool_at(now);
+        let key = (path_id.to_string(), target_dest.to_string());
+        let mut popped = None;
+        if let Some(queue) = self.warm_pool.get_mut(&key) {
+            while let Some(candidate) = queue.pop_front() {
+                if Self::is_tcp_stream_alive(&candidate.stream) {
+                    popped = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if self.warm_pool.get(&key).is_some_and(|q| q.is_empty()) {
+            self.warm_pool.remove(&key);
+        }
+        popped
+    }
+
+    fn record_path_stall_at(&mut self, path_id: &str, now: Instant) {
+        let cutoff = Duration::from_secs(STREAMING_STALL_WINDOW_SECS);
+        let q = self.path_recent_stalls.entry(path_id.to_string()).or_default();
+        while let Some(front) = q.front() {
+            if now.saturating_duration_since(*front) > cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(now);
+    }
+
+    fn evict_streaming_path(&mut self, path_id: &str) {
+        self.warm_pool.retain(|(pid, _), _| pid != path_id);
+        self.host_sticky_path.retain(|_, (pid, _)| pid != path_id);
+        self.domain_affinity.retain(|_, (pid, _)| pid != path_id);
+    }
+
+    fn recent_path_stalls_at(&self, path_id: &str, now: Instant) -> usize {
+        let cutoff = Duration::from_secs(STREAMING_STALL_WINDOW_SECS);
+        self.path_recent_stalls
+            .get(path_id)
+            .map(|q| {
+                q.iter()
+                    .filter(|ts| now.saturating_duration_since(**ts) <= cutoff)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn record_path_outcome_at(&mut self, path_id: &str, ok: bool, now: Instant) {
+        let cutoff = Duration::from_secs(STREAMING_STALL_WINDOW_SECS);
+        let q = self.path_recent_outcomes.entry(path_id.to_string()).or_default();
+        while let Some((front, _)) = q.front() {
+            if now.saturating_duration_since(*front) > cutoff {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back((now, ok));
+    }
+
+    fn path_recent_loss_ratio_at(&self, path: &WanPathRecord, now: Instant) -> f64 {
+        let cutoff = Duration::from_secs(STREAMING_STALL_WINDOW_SECS);
+        let probe_loss = if path.loss_pct.is_finite() {
+            (path.loss_pct / 100.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let flow_loss = self
+            .path_recent_outcomes
+            .get(&path.path_id)
+            .map(|q| {
+                let mut total = 0usize;
+                let mut failed = 0usize;
+                for (ts, ok) in q {
+                    if now.saturating_duration_since(*ts) <= cutoff {
+                        total += 1;
+                        if !ok {
+                            failed += 1;
+                        }
+                    }
+                }
+                if total == 0 {
+                    0.0
+                } else {
+                    failed as f64 / total as f64
+                }
+            })
+            .unwrap_or(0.0);
+        probe_loss.max(flow_loss)
+    }
+
+    /// NM-08.X3 Streaming path score: prioritizes low latency, low jitter, zero recent stalls,
+    /// and low loss rather than raw throughput alone. Used ONLY when `UsageProfile::Streaming`.
+    fn streaming_path_score_at(&self, path: &WanPathRecord, now: Instant) -> f64 {
+        let rtt_ms = self.effective_path_rtt_ms(path).max(5.0);
+        let jitter_ms = self
+            .path_rtt_jitter_ms
+            .get(&path.path_id)
+            .copied()
+            .filter(|j| j.is_finite() && *j >= 0.0)
+            .unwrap_or_else(|| if path.jitter_ms.is_finite() && path.jitter_ms >= 0.0 { path.jitter_ms } else { 0.0 });
+        let stalls = self.recent_path_stalls_at(&path.path_id, now);
+        let loss_ratio = self.path_recent_loss_ratio_at(path, now);
+        let state_factor = if path.state == PathHealth::Degraded { 0.25 } else { 1.0 };
+        let fails = self
+            .path_consecutive_failures
+            .get(&path.path_id)
+            .copied()
+            .unwrap_or(0);
+        let fail_factor = if fails >= 1 { 0.4 } else { 1.0 };
+        let latency_stability = 1000.0 / (rtt_ms + jitter_ms * 1.5);
+        let reliability_factor =
+            (1.0 - (loss_ratio * 3.5).min(0.85)) * 0.60_f64.powi(stalls.min(6) as i32) * state_factor * fail_factor;
+        let headroom = (self.effective_path_bps(path) / 10_000_000.0).clamp(0.4, 2.5);
+        let load = self.effective_load(&path.path_id) as f64;
+        (latency_stability * reliability_factor * headroom) / (load + 1.0)
+    }
+
     /// Effective EWMA for `BalancedEqualShare`: decays toward `0.0` while a path has zero
     /// active flows so a past burst cannot permanently freeze traffic onto the other path.
     fn effective_fair_ewma_bps(&self, path_id: &str) -> f64 {
@@ -1698,7 +1935,8 @@ impl ProxyState {
             }
         }
 
-        // Streaming same-host sticky affinity (only when Floor Guard does not force a single link).
+        // NM-08.X3 Streaming affinity: honor both short-window host stickiness and R1 domain affinity
+        // (respecting load cap, failures, and path health).
         if self.usage_profile == UsageProfile::Streaming {
             if let Some(host) = target_host.filter(|h| !h.is_empty()) {
                 if let Some((sticky_path_id, sticky_at)) = self.host_sticky_path.get(host).cloned() {
@@ -1709,8 +1947,10 @@ impl ProxyState {
                                 .get(&sticky_path.path_id)
                                 .copied()
                                 .unwrap_or(0);
+                            let stalls = self.recent_path_stalls_at(&sticky_path.path_id, Instant::now());
                             if sticky_path.state != PathHealth::Degraded
                                 && fails == 0
+                                && stalls == 0
                                 && self.effective_load(&sticky_path.path_id)
                                     < STREAMING_HOST_STICKY_MAX_LOAD
                             {
@@ -1720,12 +1960,63 @@ impl ProxyState {
                                     .find(|p| p.path_id != sticky_path.path_id)
                                     .cloned();
                                 self.record_host_sticky_target(Some(host), &sticky_path.path_id);
+                                if affinity_applies_to_flow {
+                                    self.record_domain_affinity(Some(host), &sticky_path.path_id);
+                                }
                                 return (sticky_path.clone(), fb);
                             }
                         }
                     }
                 }
+                if affinity_applies_to_flow {
+                    let reg = extract_registrable_domain(host);
+                    let max_age = Duration::from_secs(self.reliability.affinity_window_secs);
+                    if let Some((pinned_path_id, pinned_at)) = self.domain_affinity.get(&reg).cloned() {
+                        if pinned_at.elapsed() <= max_age {
+                            if let Some(&pinned_path) = pool.iter().find(|p| p.path_id == pinned_path_id) {
+                                let fails = self
+                                    .path_consecutive_failures
+                                    .get(&pinned_path.path_id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let stalls = self.recent_path_stalls_at(&pinned_path.path_id, Instant::now());
+                                if pinned_path.state != PathHealth::Degraded
+                                    && fails == 0
+                                    && stalls == 0
+                                    && self.effective_load(&pinned_path.path_id)
+                                        < STREAMING_HOST_STICKY_MAX_LOAD
+                                {
+                                    let fb = pool
+                                        .iter()
+                                        .copied()
+                                        .find(|p| p.path_id != pinned_path.path_id)
+                                        .cloned();
+                                    self.record_host_sticky_target(Some(host), &pinned_path.path_id);
+                                    return (pinned_path.clone(), fb);
+                                }
+                            }
+                        }
+                        self.domain_affinity.remove(&reg);
+                    }
+                }
             }
+        }
+
+        // NM-08.X3 Streaming path scoring: prefers stable low-latency, low-jitter, stall-free, low-loss paths.
+        if self.usage_profile == UsageProfile::Streaming {
+            let now = Instant::now();
+            let mut scored: Vec<(f64, &WanPathRecord)> = pool
+                .iter()
+                .map(|&p| (self.streaming_path_score_at(p, now), p))
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let sel = scored[0].1.clone();
+            let fb = scored.get(1).map(|(_, p)| (*p).clone());
+            self.record_host_sticky_target(target_host, &sel.path_id);
+            if affinity_applies_to_flow {
+                self.record_domain_affinity(target_host, &sel.path_id);
+            }
+            return (sel, fb);
         }
 
         if let Some(work_bytes) = workload_hint_bytes.filter(|&b| b > 0) {
@@ -2014,6 +2305,12 @@ impl LocalProxyServer {
         s.floor_guard_forced_count = 0;
         s.host_sticky_path.clear();
         if prev != profile {
+            s.domain_affinity.clear();
+        }
+        if profile != UsageProfile::Streaming {
+            s.warm_pool.clear();
+        }
+        if prev != profile {
             let timestamp_ms = crate::wan_registry::current_time_ms();
             if s.usage_profile_history.len() >= 100 {
                 s.usage_profile_history.remove(0);
@@ -2106,6 +2403,9 @@ impl LocalProxyServer {
         s.path_fair_state.clear();
         s.path_rtt_jitter_ms.clear();
         s.host_sticky_path.clear();
+        s.warm_pool.clear();
+        s.path_recent_stalls.clear();
+        s.path_recent_outcomes.clear();
         s.domain_affinity.clear();
         s.active_domain_flows.clear();
         s.flow_registrable_domains.clear();
@@ -2151,6 +2451,8 @@ impl LocalProxyServer {
     /// Captures a snapshot of live proxy telemetry.
     pub async fn snapshot_telemetry(&self) -> LocalProxyTelemetry {
         let mut s = self.state.lock().await;
+        s.prune_warm_pool_at(Instant::now());
+        let streaming_warm_pool_size = s.warm_pool_total_len();
         let boost_paused = s.is_boost_paused_now();
         let boost_pause_reason = if boost_paused {
             s.boost_pause_reason.clone()
@@ -2239,6 +2541,11 @@ impl LocalProxyServer {
             phone_blocked_100,
             bypass_routed_flows: s.bypass_routed_flows,
             active_affinity_domains,
+            streaming_connect_races_total: s.streaming_connect_races_total,
+            streaming_connect_race_fallback_wins: s.streaming_connect_race_fallback_wins,
+            streaming_warm_pool_hits_total: s.streaming_warm_pool_hits_total,
+            streaming_warm_pool_misses_total: s.streaming_warm_pool_misses_total,
+            streaming_warm_pool_size,
         }
     }
 }
@@ -2444,7 +2751,16 @@ async fn handle_socks5(
         s.active_flows = s.active_flows.saturating_sub(1);
         s.total_tx_bytes = s.total_tx_bytes.saturating_add(tx_bytes);
         s.total_rx_bytes = s.total_rx_bytes.saturating_add(rx_bytes);
+        let stream_ok = !remote_error && !(tx_bytes > 0 && rx_bytes == 0);
         s.record_flow_outcome(!remote_error);
+        let now = Instant::now();
+        s.record_path_outcome_at(&selected_path.path_id, stream_ok, now);
+        if !stream_ok || connect_ms >= STREAMING_STALL_CONNECT_THRESHOLD_MS {
+            s.record_path_stall_at(&selected_path.path_id, now);
+        }
+        if !stream_ok && s.usage_profile == UsageProfile::Streaming {
+            s.evict_streaming_path(&selected_path.path_id);
+        }
 
         if let Some(active) = s.per_path_active.get_mut(&selected_path.path_id) {
             *active = active.saturating_sub(1);
@@ -2711,7 +3027,16 @@ async fn handle_http_connect(
         s.active_flows = s.active_flows.saturating_sub(1);
         s.total_tx_bytes = s.total_tx_bytes.saturating_add(tx_bytes);
         s.total_rx_bytes = s.total_rx_bytes.saturating_add(rx_bytes);
+        let stream_ok = !remote_error && !(tx_bytes > 0 && rx_bytes == 0);
         s.record_flow_outcome(!remote_error);
+        let now = Instant::now();
+        s.record_path_outcome_at(&selected_path.path_id, stream_ok, now);
+        if !stream_ok || connect_ms >= STREAMING_STALL_CONNECT_THRESHOLD_MS {
+            s.record_path_stall_at(&selected_path.path_id, now);
+        }
+        if !stream_ok && s.usage_profile == UsageProfile::Streaming {
+            s.evict_streaming_path(&selected_path.path_id);
+        }
 
         if let Some(active) = s.per_path_active.get_mut(&selected_path.path_id) {
             *active = active.saturating_sub(1);
@@ -2772,14 +3097,14 @@ async fn dispatch_outbound_connection(
     let target_host = extract_target_host(target_dest);
 
     // 1. Select the best healthy physical WAN (either explicitly pinned or adaptive/round-robin)
-    let (selected_path, fallback_path) = if let Some(target_idx) = pinned_if_index {
+    let (selected_path, fallback_path, streaming_mode, phone_blocked_100) = if let Some(target_idx) = pinned_if_index {
         let reg = registry.lock().await;
         let mut s = state.lock().await;
         let found = reg.list_paths().into_iter().find(|p| p.interface_index == target_idx);
         match found {
             Some(p) => {
                 s.note_dispatch(flow_id, &p, workload_hint_bytes);
-                (p, None)
+                (p, None, false, false)
             }
             None => {
                 let err_msg = format!("Requested interface index {target_idx} not found in active WAN registry");
@@ -2907,8 +3232,49 @@ async fn dispatch_outbound_connection(
             target_host,
             bulk_exempt,
         );
+        let is_streaming = s.usage_profile == UsageProfile::Streaming;
         s.note_dispatch_for_target(flow_id, &sel, workload_hint_bytes, target_host);
-        (sel, fb)
+        if is_streaming {
+            if let Some(pooled) = s.pop_warm_socket_at(&sel.path_id, target_dest, Instant::now()) {
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&sel.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                s.streaming_warm_pool_hits_total = s.streaming_warm_pool_hits_total.saturating_add(1);
+                s.path_consecutive_failures.insert(sel.path_id.clone(), 0);
+                s.record_host_sticky_target(target_host, &sel.path_id);
+                let total_dur = total_start.elapsed().as_secs_f64() * 1000.0;
+                let pooled_addr = pooled.stream.peer_addr().ok();
+                let if_verified = pooled.getsockopt_readback == Some(sel.interface_index)
+                    || !cfg!(windows)
+                    || sel.interface_index == 0
+                    || pooled_addr.is_some_and(|a| a.ip().is_loopback());
+                let diag = FlowDiagnosticRecord {
+                    flow_id,
+                    timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                    protocol: protocol.to_string(),
+                    target_dest: target_dest.to_string(),
+                    resolved_ip: pooled_addr,
+                    selected_path_id: Some(sel.path_id.clone()),
+                    selected_interface_name: Some(sel.interface_name.clone()),
+                    selected_if_index: Some(sel.interface_index),
+                    local_ip: Some(sel.local_ip),
+                    socket_bind_result: format!("Warm pool hit ({})", pooled.bind_result),
+                    setsockopt_result: pooled.setsockopt_result,
+                    getsockopt_readback: pooled.getsockopt_readback,
+                    raw_os_error: None,
+                    io_error: None,
+                    connect_latency_ms: 0.0,
+                    total_attempt_duration_ms: total_dur,
+                    failover_attempted: false,
+                    failover_outcome: None,
+                    success: true,
+                };
+                s.record_flow_diagnostic(diag);
+                return Ok((sel, pooled.stream, if_verified));
+            }
+            s.streaming_warm_pool_misses_total = s.streaming_warm_pool_misses_total.saturating_add(1);
+        }
+        (sel, fb, is_streaming, phone_blocked_100)
     };
 
     let target_addr = match resolve_target_socket_addr(target_dest, selected_path.local_ip.is_ipv4()).await {
@@ -2949,12 +3315,55 @@ async fn dispatch_outbound_connection(
         }
     };
 
-    // 2. Attempt connection over selected physical path (bound primary connect when healthy fallback exists)
+    // 2. Attempt connection over selected physical path (or staggered connect race in Streaming mode)
     let primary_timeout = if fallback_path.is_some() {
         timeout.min(Duration::from_millis(2500))
     } else {
         timeout
     };
+
+    if streaming_mode {
+        if let Some(fb) = fallback_path.clone() {
+            let fb_addr = if fb.local_ip.is_ipv4() == selected_path.local_ip.is_ipv4() {
+                target_addr
+            } else {
+                resolve_target_socket_addr(target_dest, fb.local_ip.is_ipv4())
+                    .await
+                    .unwrap_or(target_addr)
+            };
+            let race_res = connect_streaming_race(
+                flow_id,
+                protocol,
+                target_dest,
+                target_host,
+                selected_path.clone(),
+                target_addr,
+                fb,
+                fb_addr,
+                primary_timeout,
+                timeout,
+                total_start,
+                workload_hint_bytes,
+                state,
+            )
+            .await;
+            if let Ok((ref winner_path, _, _)) = race_res {
+                if !phone_blocked_100 || !is_phone_tethered_path(winner_path) {
+                    schedule_warm_pool_refill(
+                        flow_id,
+                        protocol.to_string(),
+                        winner_path.clone(),
+                        target_dest.to_string(),
+                        if winner_path.path_id == selected_path.path_id { target_addr } else { fb_addr },
+                        timeout.min(Duration::from_millis(2500)),
+                        Arc::clone(state),
+                    );
+                }
+            }
+            return race_res;
+        }
+    }
+
     match connect_pinned_tcp_socket(flow_id, protocol, &selected_path, target_addr, primary_timeout).await {
         Ok(details) => {
             let mut s = state.lock().await;
@@ -2991,6 +3400,18 @@ async fn dispatch_outbound_connection(
                 success: true,
             };
             s.record_flow_diagnostic(diag);
+            drop(s);
+            if streaming_mode && (!phone_blocked_100 || !is_phone_tethered_path(&selected_path)) {
+                schedule_warm_pool_refill(
+                    flow_id,
+                    protocol.to_string(),
+                    selected_path.clone(),
+                    target_dest.to_string(),
+                    target_addr,
+                    timeout.min(Duration::from_millis(2500)),
+                    Arc::clone(state),
+                );
+            }
             Ok((selected_path, details.stream, primary_if_verified))
         }
         Err((primary_err, primary_raw_os, primary_latency)) => {
@@ -3131,6 +3552,467 @@ async fn dispatch_outbound_connection(
                 s.release_domain_flow(flow_id);
                 s.record_flow_outcome(false);
                 Err(format!("Primary path {} failed and no healthy fallback WAN available: {primary_err}", selected_path.interface_name))
+            }
+        }
+    }
+}
+
+/// Spawns a best-effort background TCP pre-connect (zero application bytes sent) to replenish the
+/// bounded Streaming warm pool for the same `(path_id, target_dest)`.
+fn schedule_warm_pool_refill(
+    flow_id: u64,
+    protocol: String,
+    path: WanPathRecord,
+    target_dest: String,
+    target_addr: SocketAddr,
+    timeout: Duration,
+    state: Arc<Mutex<ProxyState>>,
+) {
+    tokio::spawn(async move {
+        {
+            let mut s = state.lock().await;
+            s.prune_warm_pool_at(Instant::now());
+            if s.usage_profile != UsageProfile::Streaming
+                || s.warm_pool_key_len(&path.path_id, &target_dest) >= STREAMING_WARM_POOL_MAX_PER_KEY
+                || s.warm_pool_total_len() >= STREAMING_WARM_POOL_MAX_TOTAL
+            {
+                return;
+            }
+        }
+        if let Ok(details) = connect_pinned_tcp_socket(flow_id, &protocol, &path, target_addr, timeout).await {
+            let mut s = state.lock().await;
+            if s.usage_profile == UsageProfile::Streaming {
+                s.insert_warm_socket_at(
+                    &path.path_id,
+                    &target_dest,
+                    WarmPooledSocket {
+                        stream: details.stream,
+                        created_at: Instant::now(),
+                        bind_result: details.bind_result,
+                        setsockopt_result: details.setsockopt_result,
+                        getsockopt_readback: details.getsockopt_readback,
+                    },
+                    Instant::now(),
+                );
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_streaming_connect_success(
+    flow_id: u64,
+    protocol: &str,
+    target_dest: &str,
+    target_host: Option<&str>,
+    winner_path: &WanPathRecord,
+    winner_addr: SocketAddr,
+    details: SocketConnectDetails,
+    bind_label: String,
+    failover_attempted: bool,
+    failover_outcome: Option<String>,
+    failover_record: Option<FailoverRecord>,
+    total_dur_ms: f64,
+    loser_pending_release: Option<(&str, u64)>,
+    state: &Arc<Mutex<ProxyState>>,
+) -> (WanPathRecord, TcpStream, bool) {
+    let mut s = state.lock().await;
+    if let Some((loser_id, hint)) = loser_pending_release {
+        let pending = s.per_path_pending_hint_bytes.entry(loser_id.to_string()).or_insert(0);
+        *pending = pending.saturating_sub(hint);
+        *s.per_path_pending_hint_bytes.entry(winner_path.path_id.clone()).or_insert(0) += hint;
+    }
+    s.path_consecutive_failures.insert(winner_path.path_id.clone(), 0);
+    s.record_connect_rtt(&winner_path.path_id, details.connect_latency_ms);
+    s.record_host_sticky_target(target_host, &winner_path.path_id);
+    if let Some(record) = failover_record {
+        s.failover_records.push(record);
+    }
+    let verified = details.getsockopt_readback == Some(winner_path.interface_index)
+        || !cfg!(windows)
+        || winner_path.interface_index == 0
+        || winner_addr.ip().is_loopback();
+    s.record_flow_diagnostic(FlowDiagnosticRecord {
+        flow_id,
+        timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+        protocol: protocol.to_string(),
+        target_dest: target_dest.to_string(),
+        resolved_ip: Some(winner_addr),
+        selected_path_id: Some(winner_path.path_id.clone()),
+        selected_interface_name: Some(winner_path.interface_name.clone()),
+        selected_if_index: Some(winner_path.interface_index),
+        local_ip: Some(winner_path.local_ip),
+        socket_bind_result: bind_label,
+        setsockopt_result: details.setsockopt_result,
+        getsockopt_readback: details.getsockopt_readback,
+        raw_os_error: None,
+        io_error: None,
+        connect_latency_ms: details.connect_latency_ms,
+        total_attempt_duration_ms: total_dur_ms,
+        failover_attempted,
+        failover_outcome,
+        success: true,
+    });
+    (winner_path.clone(), details.stream, verified)
+}
+
+/// Staggered TCP connect racing (`UsageProfile::Streaming`):
+/// starts `primary_path` first; if still pending after `STREAMING_CONNECT_RACE_STAGGER_MS`, starts
+/// `fallback_path` concurrently and adopts whichever succeeds first, cancelling the slower connect
+/// without ever producing duplicate application requests.
+#[allow(clippy::too_many_arguments)]
+async fn connect_streaming_race(
+    flow_id: u64,
+    protocol: &str,
+    target_dest: &str,
+    target_host: Option<&str>,
+    primary_path: WanPathRecord,
+    primary_addr: SocketAddr,
+    fallback_path: WanPathRecord,
+    fallback_addr: SocketAddr,
+    primary_timeout: Duration,
+    fallback_timeout: Duration,
+    total_start: Instant,
+    workload_hint_bytes: Option<u64>,
+    state: &Arc<Mutex<ProxyState>>,
+) -> Result<(WanPathRecord, TcpStream, bool), String> {
+    let p_clone = primary_path.clone();
+    let p_fut = connect_pinned_tcp_socket(flow_id, protocol, &p_clone, primary_addr, primary_timeout);
+    tokio::pin!(p_fut);
+
+    let first_outcome = tokio::select! {
+        res = &mut p_fut => Some(res),
+        _ = tokio::time::sleep(Duration::from_millis(STREAMING_CONNECT_RACE_STAGGER_MS)) => None,
+    };
+
+    if let Some(Ok(details)) = first_outcome {
+        {
+            let mut s = state.lock().await;
+            if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                *inflight = inflight.saturating_sub(1);
+            }
+        }
+        let bind_label = details.bind_result.clone();
+        return Ok(finalize_streaming_connect_success(
+            flow_id,
+            protocol,
+            target_dest,
+            target_host,
+            &primary_path,
+            primary_addr,
+            details,
+            bind_label,
+            false,
+            None,
+            None,
+            total_start.elapsed().as_secs_f64() * 1000.0,
+            None,
+            state,
+        ).await);
+    }
+
+    if let Some(Err((primary_err, primary_raw_os, primary_latency))) = first_outcome {
+        {
+            let mut s = state.lock().await;
+            if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                *inflight = inflight.saturating_sub(1);
+            }
+            if let Some(hint) = workload_hint_bytes {
+                let pending = s.per_path_pending_hint_bytes.entry(primary_path.path_id.clone()).or_insert(0);
+                *pending = pending.saturating_sub(hint);
+            }
+            let c = s.path_consecutive_failures.entry(primary_path.path_id.clone()).or_insert(0);
+            *c = c.saturating_add(1);
+            s.record_path_stall_at(&primary_path.path_id, Instant::now());
+            s.record_path_outcome_at(&primary_path.path_id, false, Instant::now());
+            *s.per_path_inflight_connects.entry(fallback_path.path_id.clone()).or_insert(0) += 1;
+            if let Some(hint) = workload_hint_bytes {
+                *s.per_path_pending_hint_bytes.entry(fallback_path.path_id.clone()).or_insert(0) += hint;
+            }
+        }
+        let fail_record = FailoverRecord {
+            timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+            failed_path_id: primary_path.path_id.clone(),
+            failed_adapter_name: primary_path.interface_name.clone(),
+            fallback_path_id: fallback_path.path_id.clone(),
+            fallback_adapter_name: fallback_path.interface_name.clone(),
+            detection_latency_ms: primary_latency,
+            reason: format!("Streaming primary connect failed: {primary_err}"),
+        };
+        return match connect_pinned_tcp_socket(flow_id, protocol, &fallback_path, fallback_addr, fallback_timeout).await {
+            Ok(fb_details) => {
+                {
+                    let mut s = state.lock().await;
+                    if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                        *inflight = inflight.saturating_sub(1);
+                    }
+                }
+                let bind_label = fb_details.bind_result.clone();
+                Ok(finalize_streaming_connect_success(
+                    flow_id,
+                    protocol,
+                    target_dest,
+                    target_host,
+                    &fallback_path,
+                    fallback_addr,
+                    fb_details,
+                    bind_label,
+                    true,
+                    Some(format!("Recovered via Streaming fallback {}", fallback_path.interface_name)),
+                    Some(fail_record),
+                    total_start.elapsed().as_secs_f64() * 1000.0,
+                    None,
+                    state,
+                ).await)
+            }
+            Err((fb_err, fb_raw_os, fb_latency)) => {
+                let mut s = state.lock().await;
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                if let Some(hint) = workload_hint_bytes {
+                    let pending = s.per_path_pending_hint_bytes.entry(fallback_path.path_id.clone()).or_insert(0);
+                    *pending = pending.saturating_sub(hint);
+                }
+                let c = s.path_consecutive_failures.entry(fallback_path.path_id.clone()).or_insert(0);
+                *c = c.saturating_add(1);
+                s.failover_records.push(fail_record);
+                s.release_domain_flow(flow_id);
+                s.record_flow_outcome(false);
+                s.record_path_outcome_at(&fallback_path.path_id, false, Instant::now());
+                s.record_flow_diagnostic(FlowDiagnosticRecord {
+                    flow_id,
+                    timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                    protocol: protocol.to_string(),
+                    target_dest: target_dest.to_string(),
+                    resolved_ip: Some(fallback_addr),
+                    selected_path_id: Some(fallback_path.path_id.clone()),
+                    selected_interface_name: Some(fallback_path.interface_name.clone()),
+                    selected_if_index: Some(fallback_path.interface_index),
+                    local_ip: Some(fallback_path.local_ip),
+                    socket_bind_result: "Fallback connect failed".to_string(),
+                    setsockopt_result: None,
+                    getsockopt_readback: None,
+                    raw_os_error: fb_raw_os.or(primary_raw_os),
+                    io_error: Some(format!("Primary: {primary_err}; Fallback: {fb_err}")),
+                    connect_latency_ms: fb_latency,
+                    total_attempt_duration_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                    failover_attempted: true,
+                    failover_outcome: Some(format!("Failed on fallback {}: {fb_err}", fallback_path.interface_name)),
+                    success: false,
+                });
+                Err(format!("Both primary ({primary_err}) and fallback ({fb_err}) failed"))
+            }
+        };
+    }
+
+    // Stagger timer expired while primary is still connecting: launch fallback concurrently and race.
+    {
+        let mut s = state.lock().await;
+        s.streaming_connect_races_total = s.streaming_connect_races_total.saturating_add(1);
+        *s.per_path_inflight_connects.entry(fallback_path.path_id.clone()).or_insert(0) += 1;
+    }
+
+    let fb_clone = fallback_path.clone();
+    let fb_fut = connect_pinned_tcp_socket(flow_id, protocol, &fb_clone, fallback_addr, fallback_timeout);
+    tokio::pin!(fb_fut);
+
+    enum RaceWinner {
+        Primary(Result<SocketConnectDetails, (String, Option<i32>, f64)>),
+        Fallback(Result<SocketConnectDetails, (String, Option<i32>, f64)>),
+    }
+
+    let first_leg = tokio::select! {
+        res = &mut p_fut => RaceWinner::Primary(res),
+        res = &mut fb_fut => RaceWinner::Fallback(res),
+    };
+
+    match first_leg {
+        RaceWinner::Primary(Ok(details)) => {
+            {
+                let mut s = state.lock().await;
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+            }
+            let bind_label = format!("Race primary won ({})", details.bind_result);
+            Ok(finalize_streaming_connect_success(
+                flow_id,
+                protocol,
+                target_dest,
+                target_host,
+                &primary_path,
+                primary_addr,
+                details,
+                bind_label,
+                false,
+                None,
+                None,
+                total_start.elapsed().as_secs_f64() * 1000.0,
+                None,
+                state,
+            ).await)
+        }
+        RaceWinner::Fallback(Ok(fb_details)) => {
+            let detection_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+            {
+                let mut s = state.lock().await;
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                s.streaming_connect_race_fallback_wins = s.streaming_connect_race_fallback_wins.saturating_add(1);
+                s.record_path_stall_at(&primary_path.path_id, Instant::now());
+            }
+            let fail_record = FailoverRecord {
+                timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                failed_path_id: primary_path.path_id.clone(),
+                failed_adapter_name: primary_path.interface_name.clone(),
+                fallback_path_id: fallback_path.path_id.clone(),
+                fallback_adapter_name: fallback_path.interface_name.clone(),
+                detection_latency_ms: detection_ms,
+                reason: "Streaming connect race won by faster fallback".to_string(),
+            };
+            let bind_label = format!("Race fallback won ({})", fb_details.bind_result);
+            Ok(finalize_streaming_connect_success(
+                flow_id,
+                protocol,
+                target_dest,
+                target_host,
+                &fallback_path,
+                fallback_addr,
+                fb_details,
+                bind_label,
+                true,
+                Some(format!("Race won by fallback {}", fallback_path.interface_name)),
+                Some(fail_record),
+                detection_ms,
+                workload_hint_bytes.map(|h| (primary_path.path_id.as_str(), h)),
+                state,
+            ).await)
+        }
+        RaceWinner::Primary(Err((primary_err, _primary_raw_os, primary_latency))) => {
+            {
+                let mut s = state.lock().await;
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                let c = s.path_consecutive_failures.entry(primary_path.path_id.clone()).or_insert(0);
+                *c = c.saturating_add(1);
+                s.record_path_stall_at(&primary_path.path_id, Instant::now());
+                s.record_path_outcome_at(&primary_path.path_id, false, Instant::now());
+            }
+            match fb_fut.await {
+                Ok(fb_details) => {
+                    {
+                        let mut s = state.lock().await;
+                        if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                            *inflight = inflight.saturating_sub(1);
+                        }
+                        s.streaming_connect_race_fallback_wins = s.streaming_connect_race_fallback_wins.saturating_add(1);
+                    }
+                    let fail_record = FailoverRecord {
+                        timestamp_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+                        failed_path_id: primary_path.path_id.clone(),
+                        failed_adapter_name: primary_path.interface_name.clone(),
+                        fallback_path_id: fallback_path.path_id.clone(),
+                        fallback_adapter_name: fallback_path.interface_name.clone(),
+                        detection_latency_ms: primary_latency,
+                        reason: format!("Race primary errored: {primary_err}"),
+                    };
+                    let bind_label = fb_details.bind_result.clone();
+                    Ok(finalize_streaming_connect_success(
+                        flow_id,
+                        protocol,
+                        target_dest,
+                        target_host,
+                        &fallback_path,
+                        fallback_addr,
+                        fb_details,
+                        bind_label,
+                        true,
+                        Some(format!("Recovered via fallback {}", fallback_path.interface_name)),
+                        Some(fail_record),
+                        total_start.elapsed().as_secs_f64() * 1000.0,
+                        workload_hint_bytes.map(|h| (primary_path.path_id.as_str(), h)),
+                        state,
+                    ).await)
+                }
+                Err((fb_err, _, _)) => {
+                    let mut s = state.lock().await;
+                    if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                        *inflight = inflight.saturating_sub(1);
+                    }
+                    if let Some(hint) = workload_hint_bytes {
+                        let pending = s.per_path_pending_hint_bytes.entry(primary_path.path_id.clone()).or_insert(0);
+                        *pending = pending.saturating_sub(hint);
+                    }
+                    let c = s.path_consecutive_failures.entry(fallback_path.path_id.clone()).or_insert(0);
+                    *c = c.saturating_add(1);
+                    s.release_domain_flow(flow_id);
+                    s.record_flow_outcome(false);
+                    s.record_path_outcome_at(&fallback_path.path_id, false, Instant::now());
+                    Err(format!("Both primary ({primary_err}) and fallback ({fb_err}) failed"))
+                }
+            }
+        }
+        RaceWinner::Fallback(Err((fb_err, _, _))) => {
+            {
+                let mut s = state.lock().await;
+                if let Some(inflight) = s.per_path_inflight_connects.get_mut(&fallback_path.path_id) {
+                    *inflight = inflight.saturating_sub(1);
+                }
+                let c = s.path_consecutive_failures.entry(fallback_path.path_id.clone()).or_insert(0);
+                *c = c.saturating_add(1);
+                s.record_path_outcome_at(&fallback_path.path_id, false, Instant::now());
+            }
+            match p_fut.await {
+                Ok(details) => {
+                    {
+                        let mut s = state.lock().await;
+                        if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                            *inflight = inflight.saturating_sub(1);
+                        }
+                    }
+                    let bind_label = details.bind_result.clone();
+                    Ok(finalize_streaming_connect_success(
+                        flow_id,
+                        protocol,
+                        target_dest,
+                        target_host,
+                        &primary_path,
+                        primary_addr,
+                        details,
+                        bind_label,
+                        false,
+                        None,
+                        None,
+                        total_start.elapsed().as_secs_f64() * 1000.0,
+                        None,
+                        state,
+                    ).await)
+                }
+                Err((primary_err, _, _)) => {
+                    let mut s = state.lock().await;
+                    if let Some(inflight) = s.per_path_inflight_connects.get_mut(&primary_path.path_id) {
+                        *inflight = inflight.saturating_sub(1);
+                    }
+                    if let Some(hint) = workload_hint_bytes {
+                        let pending = s.per_path_pending_hint_bytes.entry(primary_path.path_id.clone()).or_insert(0);
+                        *pending = pending.saturating_sub(hint);
+                    }
+                    let c = s.path_consecutive_failures.entry(primary_path.path_id.clone()).or_insert(0);
+                    *c = c.saturating_add(1);
+                    s.release_domain_flow(flow_id);
+                    s.record_flow_outcome(false);
+                    s.record_path_outcome_at(&primary_path.path_id, false, Instant::now());
+                    Err(format!("Both primary ({primary_err}) and fallback ({fb_err}) failed"))
+                }
             }
         }
     }
@@ -4826,5 +5708,280 @@ mod tests {
         assert!(err_b, "stalled connection closed by idle timeout must report remote_error=true");
         assert!(start.elapsed() >= Duration::from_millis(300));
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn x3_connect_racing_picks_first_success_and_cancels_loser() {
+        // Reserve an unbound port where Windows TCP connect stalls ~2s before refusing, plus a live listener.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = live_listener.accept().await {
+                accept_count_srv.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(b"OK_ONCE").await;
+                });
+            }
+        });
+
+        let state = Arc::new(Mutex::new(ProxyState::new()));
+        let mut wifi = test_path("wan-wifi", "Wi-Fi", 10.0, PathHealth::Healthy, true);
+        wifi.interface_index = 0;
+        let mut eth = test_path("wan-eth2", "Ethernet 2", 30.0, PathHealth::Healthy, true);
+        eth.interface_index = 0;
+
+        {
+            let mut s = state.lock().await;
+            s.usage_profile = UsageProfile::Streaming;
+            s.note_dispatch_for_target(7001, &wifi, None, Some("video.example.com"));
+        }
+
+        let started = Instant::now();
+        let (winner, mut stream, _) = connect_streaming_race(
+            7001,
+            "HTTP CONNECT",
+            "video.example.com:443",
+            Some("video.example.com"),
+            wifi.clone(),
+            dead_addr,
+            eth.clone(),
+            live_addr,
+            Duration::from_millis(1200),
+            Duration::from_millis(1200),
+            started,
+            None,
+            &state,
+        )
+        .await
+        .expect("connect race must succeed on live fallback");
+
+        let elapsed = started.elapsed();
+        assert_eq!(winner.path_id, "wan-eth2", "fallback must win race over slow/stalled primary");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "connect race should adopt staggered fallback well before 1200ms primary timeout (took {elapsed:?})"
+        );
+
+        stream.write_all(b"GET /seg HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut resp = [0u8; 16];
+        let n = stream.read(&mut resp).await.unwrap();
+        assert_eq!(&resp[..n], b"OK_ONCE");
+        assert_eq!(
+            accept_count.load(Ordering::Relaxed),
+            1,
+            "connect race must never duplicate application connections/requests"
+        );
+
+        let s = state.lock().await;
+        assert_eq!(s.streaming_connect_races_total, 1);
+        assert_eq!(s.streaming_connect_race_fallback_wins, 1);
+        assert_eq!(s.per_path_inflight_connects.get("wan-wifi").copied().unwrap_or(0), 0);
+        assert_eq!(s.per_path_inflight_connects.get("wan-eth2").copied().unwrap_or(0), 0);
+        drop(s);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn x3_warm_pool_ttl_limits_and_dead_socket_eviction() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let mut peers = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                peers.push(sock);
+                if peers.len() > 64 {
+                    break;
+                }
+            }
+        });
+
+        let mut st = ProxyState::new();
+        st.usage_profile = UsageProfile::Streaming;
+        let now = Instant::now();
+
+        // 1. Per-key cap = STREAMING_WARM_POOL_MAX_PER_KEY (2).
+        for i in 0..3 {
+            let sock = TcpStream::connect(addr).await.unwrap();
+            let inserted = st.insert_warm_socket_at(
+                "wan-wifi",
+                "cdn.video.test:443",
+                WarmPooledSocket {
+                    stream: sock,
+                    created_at: now,
+                    bind_result: format!("s{i}"),
+                    setsockopt_result: None,
+                    getsockopt_readback: Some(9),
+                },
+                now,
+            );
+            assert_eq!(inserted, i < STREAMING_WARM_POOL_MAX_PER_KEY);
+        }
+        assert_eq!(
+            st.warm_pool_key_len("wan-wifi", "cdn.video.test:443"),
+            STREAMING_WARM_POOL_MAX_PER_KEY
+        );
+
+        // 2. TTL eviction removes stale sockets older than STREAMING_WARM_POOL_TTL_SECS.
+        st.warm_pool.clear();
+        let stale_sock = TcpStream::connect(addr).await.unwrap();
+        let stale_ts = now - Duration::from_secs(STREAMING_WARM_POOL_TTL_SECS + 1);
+        assert!(st.insert_warm_socket_at(
+            "wan-wifi",
+            "ttl.video.test:443",
+            WarmPooledSocket {
+                stream: stale_sock,
+                created_at: stale_ts,
+                bind_result: "stale".into(),
+                setsockopt_result: None,
+                getsockopt_readback: Some(9),
+            },
+            stale_ts,
+        ));
+        assert!(
+            st.pop_warm_socket_at("wan-wifi", "ttl.video.test:443", now).is_none(),
+            "expired warm socket beyond TTL must be evicted before reuse"
+        );
+
+        // 3. Dead peer socket is skipped automatically and live socket behind it is returned.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        let dead_sock = TcpStream::connect(dead_addr).await.unwrap();
+        let (peer_sock, _) = dead_listener.accept().await.unwrap();
+        drop(peer_sock);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let live_sock = TcpStream::connect(addr).await.unwrap();
+        assert!(st.insert_warm_socket_at(
+            "wan-wifi",
+            "mix.video.test:443",
+            WarmPooledSocket {
+                stream: dead_sock,
+                created_at: now,
+                bind_result: "dead".into(),
+                setsockopt_result: None,
+                getsockopt_readback: None,
+            },
+            now,
+        ));
+        assert!(st.insert_warm_socket_at(
+            "wan-wifi",
+            "mix.video.test:443",
+            WarmPooledSocket {
+                stream: live_sock,
+                created_at: now,
+                bind_result: "live".into(),
+                setsockopt_result: None,
+                getsockopt_readback: None,
+            },
+            now,
+        ));
+        let popped = st
+            .pop_warm_socket_at("wan-wifi", "mix.video.test:443", now)
+            .expect("live socket behind dead peer must be returned");
+        assert_eq!(popped.bind_result, "live");
+
+        // 4. Global cap <= STREAMING_WARM_POOL_MAX_TOTAL (24).
+        st.warm_pool.clear();
+        for k in 0..30 {
+            let s = TcpStream::connect(addr).await.unwrap();
+            let ok = st.insert_warm_socket_at(
+                "wan-wifi",
+                &format!("h{k}.video.test:443"),
+                WarmPooledSocket {
+                    stream: s,
+                    created_at: now,
+                    bind_result: "cap".into(),
+                    setsockopt_result: None,
+                    getsockopt_readback: None,
+                },
+                now,
+            );
+            assert_eq!(ok, k < STREAMING_WARM_POOL_MAX_TOTAL);
+        }
+        assert_eq!(st.warm_pool_total_len(), STREAMING_WARM_POOL_MAX_TOTAL);
+
+        // 5. Runtime switch back to Download drains the warm pool cleanly.
+        let cfg = LocalProxyConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            connect_timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_secs(5),
+            max_consecutive_failures: 3,
+            health_probe_interval: Duration::from_secs(60),
+            auto_discovery: false,
+        };
+        let server = LocalProxyServer::new(cfg, Arc::new(Mutex::new(WanPathRegistry::new())));
+        server.set_usage_profile(UsageProfile::Streaming).await;
+        {
+            let sock = TcpStream::connect(addr).await.unwrap();
+            let mut ps = server.state.lock().await;
+            ps.insert_warm_socket_at(
+                "wan-wifi",
+                "switch.video.test:443",
+                WarmPooledSocket {
+                    stream: sock,
+                    created_at: Instant::now(),
+                    bind_result: "sw".into(),
+                    setsockopt_result: None,
+                    getsockopt_readback: None,
+                },
+                Instant::now(),
+            );
+            assert_eq!(ps.warm_pool_total_len(), 1);
+        }
+        server.set_usage_profile(UsageProfile::Download).await;
+        assert_eq!(server.snapshot_telemetry().await.streaming_warm_pool_size, 0);
+        srv.abort();
+    }
+
+    #[test]
+    fn x3_streaming_path_scoring_prefers_low_jitter_low_stall_low_loss_path() {
+        let mut steady_wifi = test_path("wan-wifi", "Wi-Fi", 18.0, PathHealth::Healthy, true);
+        steady_wifi.jitter_ms = 2.0;
+        steady_wifi.loss_pct = 0.0;
+
+        let mut noisy_cell = test_path("wan-eth2", "Ethernet 2", 75.0, PathHealth::Healthy, true);
+        noisy_cell.jitter_ms = 55.0;
+        noisy_cell.loss_pct = 4.0;
+
+        let paths = vec![steady_wifi.clone(), noisy_cell.clone()];
+        let mut st = ProxyState::new();
+        let now = Instant::now();
+
+        // Give noisy_cell much higher bulk throughput than steady_wifi, plus jitter, stalls, and loss.
+        for _ in 0..4 {
+            st.record_throughput_sample("wan-wifi", 3_500_000, Duration::from_secs(1)); // 28 Mbps
+            st.record_throughput_sample("wan-eth2", 9_000_000, Duration::from_secs(1)); // 72 Mbps
+            st.record_connect_rtt("wan-wifi", 18.0);
+        }
+        for rtt in [20.0, 140.0, 25.0, 160.0] {
+            st.record_connect_rtt("wan-eth2", rtt);
+        }
+        st.record_path_stall_at("wan-eth2", now);
+        st.record_path_stall_at("wan-eth2", now);
+        st.record_path_outcome_at("wan-eth2", false, now);
+
+        // Under Download, higher bulk bandwidth wins.
+        st.usage_profile = UsageProfile::Download;
+        let (dl_pick, _) = st.select_path_for_target(&paths, None, Some("bulk.example.com"));
+        assert_eq!(dl_pick.path_id, "wan-eth2", "Download must prioritize higher throughput");
+
+        // Under Streaming, stability (low RTT/jitter/stalls/loss) beats raw throughput.
+        st.usage_profile = UsageProfile::Streaming;
+        let wifi_score = st.streaming_path_score_at(&steady_wifi, now);
+        let cell_score = st.streaming_path_score_at(&noisy_cell, now);
+        assert!(
+            wifi_score > cell_score * 3.0,
+            "Streaming score must strongly prefer steady path ({wifi_score:.2}) over jittery/stalled path ({cell_score:.2})"
+        );
+        let (st_pick, _) = st.select_path_for_target(&paths, None, Some("stream.example.com"));
+        assert_eq!(st_pick.path_id, "wan-wifi");
     }
 }

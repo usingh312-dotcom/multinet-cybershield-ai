@@ -1994,6 +1994,11 @@ pub struct LocalProxyTelemetryDto {
     pub phone_blocked_100: bool,
     pub bypass_routed_flows: u64,
     pub active_affinity_domains: usize,
+    pub streaming_connect_races_total: u64,
+    pub streaming_connect_race_fallback_wins: u64,
+    pub streaming_warm_pool_hits_total: u64,
+    pub streaming_warm_pool_misses_total: u64,
+    pub streaming_warm_pool_size: usize,
 }
 
 fn default_smart_max_flows_dto() -> usize {
@@ -2185,6 +2190,11 @@ impl From<bonding_engine::LocalProxyTelemetry> for LocalProxyTelemetryDto {
             phone_blocked_100: t.phone_blocked_100,
             bypass_routed_flows: t.bypass_routed_flows,
             active_affinity_domains: t.active_affinity_domains,
+            streaming_connect_races_total: t.streaming_connect_races_total,
+            streaming_connect_race_fallback_wins: t.streaming_connect_race_fallback_wins,
+            streaming_warm_pool_hits_total: t.streaming_warm_pool_hits_total,
+            streaming_warm_pool_misses_total: t.streaming_warm_pool_misses_total,
+            streaming_warm_pool_size: t.streaming_warm_pool_size,
         }
     }
 }
@@ -2675,6 +2685,11 @@ pub async fn get_local_proxy_status(
             phone_blocked_100: phone_usage_pct >= 100.0,
             bypass_routed_flows: 0,
             active_affinity_domains: 0,
+            streaming_connect_races_total: 0,
+            streaming_connect_race_fallback_wins: 0,
+            streaming_warm_pool_hits_total: 0,
+            streaming_warm_pool_misses_total: 0,
+            streaming_warm_pool_size: 0,
         })
     }
 }

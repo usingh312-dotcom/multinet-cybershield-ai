@@ -545,6 +545,11 @@ export type LocalProxyTelemetry = {
   phoneBlocked100?: boolean;
   bypassRoutedFlows?: number;
   activeAffinityDomains?: number;
+  streamingConnectRacesTotal?: number;
+  streamingConnectRaceFallbackWins?: number;
+  streamingWarmPoolHitsTotal?: number;
+  streamingWarmPoolMissesTotal?: number;
+  streamingWarmPoolSize?: number;
 };
 
 export type UsageProfile = "download" | "streaming";

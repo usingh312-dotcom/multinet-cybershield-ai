@@ -290,6 +290,15 @@ describe("NM-08.UX1 Simple Mode UI", () => {
     const bestForGroup = screen.getByRole("radiogroup", { name: "Best for" });
     await user.click(within(bestForGroup).getByRole("radio", { name: "Video" }));
     await waitFor(() => expect(profile).toBe("streaming"));
+    expect(
+      screen.getByText("Optimized for smooth playback. Speed may be a bit lower than Download mode.")
+    ).toBeInTheDocument();
+    const smoothToggle = screen.getByRole("switch", { name: "Smooth video" });
+    expect(smoothToggle).toHaveAttribute("aria-checked", "true");
+    await user.click(smoothToggle);
+    await waitFor(() => expect(profile).toBe("download"));
+    await user.click(smoothToggle);
+    await waitFor(() => expect(profile).toBe("streaming"));
 
     await user.click(screen.getByRole("button", { name: "Test my speed" }));
     await waitFor(() => {

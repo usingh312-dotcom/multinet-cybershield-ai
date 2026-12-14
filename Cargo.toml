@@ -9,6 +9,7 @@ members = [
   "crates/speed-test",
   "crates/routing-engine",
   "crates/bonding-engine",
+  "crates/download-manager",
   "crates/tunnel-protocol",
   "crates/tunnel-security",
   "crates/security-core",
@@ -24,6 +25,7 @@ members = [
   "crates/audit-logger",
   "crates/benchmark-core",
   "crates/netbench-cli",
+  "crates/peer-share",
   "relay/bonding-server",
   "relay/session-manager",
   "relay/security-api",
@@ -73,6 +75,10 @@ windows-sys = { version = "0.61", features = [
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
 ] }
 
 network-core = { path = "crates/network-core" }
@@ -85,5 +91,6 @@ telemetry = { path = "crates/telemetry" }
 audit-logger = { path = "crates/audit-logger" }
 security-policy = { path = "crates/security-policy" }
 bonding-engine = { path = "crates/bonding-engine" }
+download-manager = { path = "crates/download-manager" }
 tunnel-protocol = { path = "crates/tunnel-protocol" }
 benchmark-core = { path = "crates/benchmark-core" }

@@ -1054,6 +1054,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
+name = "download-manager"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bonding-engine",
+ "network-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "dpi"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2562,6 +2584,7 @@ dependencies = [
  "async-trait",
  "audit-logger",
  "bonding-engine",
+ "download-manager",
  "interface-discovery",
  "network-core",
  "network-monitor",

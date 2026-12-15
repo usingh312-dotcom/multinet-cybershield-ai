@@ -162,6 +162,18 @@ impl WanPathRegistry {
     /// Registers a physical network interface into the registry.
     /// Virtual, loopback, or down interfaces are safely ignored.
     pub fn register_interface(&mut self, iface: &NetworkInterface) -> Option<WanPathId> {
+        let empty = HashMap::new();
+        self.register_interface_with_classification(iface, None, &empty)
+    }
+
+    /// Registers a physical interface while applying real OS metered flags, classified adapter
+    /// category defaults, and per-interface user overrides.
+    pub fn register_interface_with_classification(
+        &mut self,
+        iface: &NetworkInterface,
+        os_metered: Option<bool>,
+        metered_overrides: &HashMap<String, bool>,
+    ) -> Option<WanPathId> {
         if !iface.is_eligible_for_bonding() {
             return None;
         }
@@ -172,6 +184,11 @@ impl WanPathRegistry {
             .or_else(|| iface.first_address_of_family(false))?;
 
         let path_id = Self::make_path_id(iface, &local_ip);
+        let meta = interface_discovery::classify_network_interface(iface, None, os_metered, None);
+        let user_override = metered_overrides.get(&iface.id).copied();
+        let resolved_metered =
+            interface_discovery::resolve_metered_status(meta.category, os_metered, user_override)
+                .is_metered;
 
         // Prefer IPv4 gateway if available to avoid showing fe80:: link-local gateways
         let gateway_ip = iface
@@ -192,6 +209,7 @@ impl WanPathRegistry {
             existing.mac_address = iface.mac_address.clone();
             existing.kind = iface.kind;
             existing.is_eligible = iface.is_eligible_for_bonding();
+            existing.is_metered = resolved_metered;
             if let Some(speed) = iface.transmit_link_speed_bps {
                 existing.estimated_bandwidth_bps = speed as f64;
             }
@@ -225,10 +243,7 @@ impl WanPathRegistry {
             relay_reachable: false,
             is_eligible: iface.is_eligible_for_bonding(),
             policy: WanPolicy::Primary,
-            is_metered: iface.kind == InterfaceKind::Ppp
-                || iface.description.to_lowercase().contains("cellular")
-                || iface.description.to_lowercase().contains("mobile")
-                || iface.name.to_lowercase().contains("cellular"),
+            is_metered: resolved_metered,
             data_limit_bytes: None,
             data_used_bytes: 0,
             data_limit_reached: false,
@@ -236,6 +251,18 @@ impl WanPathRegistry {
 
         self.paths.insert(path_id.clone(), record);
         Some(path_id)
+    }
+
+    /// Updates `is_metered` across all registered paths belonging to `interface_id`.
+    pub fn set_interface_metered(&mut self, interface_id: &str, metered: bool) -> bool {
+        let mut updated = false;
+        for p in self.paths.values_mut() {
+            if p.interface_id == interface_id {
+                p.is_metered = metered;
+                updated = true;
+            }
+        }
+        updated
     }
 
     /// Directly inserts or replaces a WAN path record (e.g. for testing or manual configuration).

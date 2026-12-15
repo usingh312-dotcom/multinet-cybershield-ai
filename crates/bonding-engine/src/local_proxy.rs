@@ -262,7 +262,13 @@ pub fn extract_registrable_domain(host_or_dest: &str) -> String {
     }
 }
 
-/// Identifies whether a WAN path represents a metered / phone USB-tethered link rather than primary Wi-Fi/LAN.
+/// Identifies whether a WAN path represents a limited/metered connection (`UsbTether`, `MobileBroadband`,
+/// `BluetoothPan`, OS-metered `Wi-Fi` hotspot, or legacy USB-tether fallback) rather than unlimited Wi-Fi/LAN.
+pub fn is_metered_limited_path(path: &WanPathRecord) -> bool {
+    is_phone_tethered_path(path)
+}
+
+/// Identifies whether a WAN path represents a metered / limited-data link rather than primary Wi-Fi/LAN.
 pub fn is_phone_tethered_path(path: &WanPathRecord) -> bool {
     if path.is_metered {
         return true;
@@ -821,6 +827,10 @@ struct ProxyState {
     phone_daily_used_bytes: u64,
     phone_monthly_used_bytes: u64,
     bypass_routed_flows: u64,
+    /// Per-interface user override for `"Count this connection as limited data"`, keyed by `interface_id`.
+    metered_overrides: HashMap<String, bool>,
+    /// Optional 2-link selection `(primary_interface_id, secondary_interface_id)` when > 2 links exist.
+    selected_link_ids: Option<(String, String)>,
     /// NM-08.X3 Streaming Accelerator warm TCP pool keyed by `(path_id, target_dest)`.
     warm_pool: HashMap<(String, String), VecDeque<WarmPooledSocket>>,
     /// NM-08.X3 Per-path recent stall timestamps (connect stalls or broken streams).
@@ -887,6 +897,8 @@ impl ProxyState {
             phone_daily_used_bytes: 0,
             phone_monthly_used_bytes: 0,
             bypass_routed_flows: 0,
+            metered_overrides: HashMap::new(),
+            selected_link_ids: None,
             warm_pool: HashMap::new(),
             path_recent_stalls: HashMap::new(),
             path_recent_outcomes: HashMap::new(),
@@ -895,6 +907,13 @@ impl ProxyState {
             streaming_warm_pool_hits_total: 0,
             streaming_warm_pool_misses_total: 0,
         }
+    }
+
+    fn is_path_limited_data(&self, path: &WanPathRecord) -> bool {
+        if let Some(&override_val) = self.metered_overrides.get(&path.interface_id) {
+            return override_val;
+        }
+        is_phone_tethered_path(path)
     }
 
     fn phone_usage_status(&self) -> (f64, bool, bool) {
@@ -1118,8 +1137,8 @@ impl ProxyState {
         pool.iter()
             .copied()
             .max_by(|a, b| {
-                let a_non_phone = u8::from(!is_phone_tethered_path(a));
-                let b_non_phone = u8::from(!is_phone_tethered_path(b));
+                let a_non_phone = u8::from(!self.is_path_limited_data(a));
+                let b_non_phone = u8::from(!self.is_path_limited_data(b));
                 let a_bps = self
                     .path_throughput
                     .get(&a.path_id)
@@ -2468,6 +2487,78 @@ impl LocalProxyServer {
         s.recent_flow_outcomes.clear();
     }
 
+    /// Applies per-interface `"Count this connection as limited data"` overrides (`interface_id -> bool`)
+    /// to both the live registry and proxy policy state.
+    pub async fn set_metered_overrides(&self, overrides: HashMap<String, bool>) {
+        {
+            let mut s = self.state.lock().await;
+            s.metered_overrides = overrides.clone();
+        }
+        let mut reg = self.registry.lock().await;
+        let ids: Vec<(String, String)> = reg
+            .list_paths()
+            .into_iter()
+            .map(|p| (p.path_id, p.interface_id))
+            .collect();
+        for (_pid, iface_id) in ids {
+            if let Some(&val) = overrides.get(&iface_id) {
+                reg.set_interface_metered(&iface_id, val);
+            }
+        }
+    }
+
+    /// Selects which two interface IDs Mode A uses when more than two usable links exist.
+    pub async fn set_selected_links(
+        &self,
+        primary_interface_id: Option<String>,
+        secondary_interface_id: Option<String>,
+    ) {
+        let mut s = self.state.lock().await;
+        s.selected_link_ids = match (primary_interface_id, secondary_interface_id) {
+            (Some(a), Some(b)) if !a.trim().is_empty() && !b.trim().is_empty() && a != b => {
+                Some((a, b))
+            }
+            _ => None,
+        };
+    }
+}
+
+/// Resolves the egress public IP address for a single physical `WanPathRecord` using a strict
+/// pinned TCP socket (`IP_UNICAST_IF`). Used read-only by the Setup Wizard independence check.
+pub async fn probe_path_public_ip(
+    path: &WanPathRecord,
+    timeout: Duration,
+) -> Result<String, String> {
+    let target: SocketAddr = SocketAddr::from(([1, 1, 1, 1], 80));
+    let details = connect_pinned_tcp_socket(0, "INDEPENDENCE_CHECK", path, target, timeout)
+        .await
+        .map_err(|(err, _, _)| err)?;
+    let mut stream = details.stream;
+    tokio::io::AsyncWriteExt::write_all(
+        &mut stream,
+        b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .map_err(|e| format!("public IP request failed: {e}"))?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(timeout, tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf))
+        .await
+        .map_err(|_| "public IP read timed out".to_string())?
+        .map_err(|e| format!("public IP read failed: {e}"))?;
+    let body = String::from_utf8_lossy(&buf);
+    for line in body.lines() {
+        if let Some(ip_str) = line.strip_prefix("ip=") {
+            let trimmed = ip_str.trim();
+            if !trimmed.is_empty() && trimmed.parse::<IpAddr>().is_ok() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    Err("public IP response missing ip= field".to_string())
+}
+
+impl LocalProxyServer {
+
     /// Benchmark-only: clears all adaptive/equal-share scheduler state (`path_throughput` including
     /// decayed peak data, `path_fair_state`, and floor-guard counters) so each benchmark trial starts
     /// clean. Do not call during normal user traffic.
@@ -2806,7 +2897,7 @@ async fn handle_socks5(
         s.reset_generation
     };
 
-    let is_phone_path = is_phone_tethered_path(&selected_path);
+    let is_phone_path = state.lock().await.is_path_limited_data(&selected_path);
     let (tx_bytes, rx_bytes, remote_error) = relay_bidirectional_data_with_metrics(
         client,
         bound_socket,
@@ -3084,7 +3175,7 @@ async fn handle_http_connect(
         s.reset_generation
     };
 
-    let is_phone_path = is_phone_tethered_path(&selected_path);
+    let is_phone_path = state.lock().await.is_path_limited_data(&selected_path);
     let (tx_bytes, rx_bytes, remote_error) = relay_bidirectional_data_with_metrics(
         client,
         bound_socket,
@@ -3270,7 +3361,23 @@ async fn dispatch_outbound_connection(
             return Err(err_msg);
         }
 
-        // NM-08.R1 Bypass List ("Safe sites use Wi-Fi only") & Phone Data Cap enforcement.
+        let selected_candidates: Vec<WanPathRecord> =
+            if let Some((ref primary_id, ref secondary_id)) = s.selected_link_ids {
+                let matched: Vec<WanPathRecord> = candidate_paths
+                    .iter()
+                    .filter(|p| p.interface_id == *primary_id || p.interface_id == *secondary_id)
+                    .cloned()
+                    .collect();
+                if !matched.is_empty() {
+                    matched
+                } else {
+                    candidate_paths
+                }
+            } else {
+                candidate_paths
+            };
+
+        // NM-08.R1 Bypass List ("Safe sites use Wi-Fi only") & Metered Data Cap enforcement.
         let is_bypass_domain = target_host.is_some_and(|host| {
             matches_bypass_domain(
                 host,
@@ -3279,11 +3386,11 @@ async fn dispatch_outbound_connection(
             )
         });
         let (_, _, phone_blocked_100) = s.phone_usage_status();
-        let filtered_paths: Vec<WanPathRecord> = candidate_paths
+        let filtered_paths: Vec<WanPathRecord> = selected_candidates
             .into_iter()
             .filter(|p| {
-                let is_phone = is_phone_tethered_path(p);
-                !(is_phone && (is_bypass_domain || phone_blocked_100))
+                let is_limited = s.is_path_limited_data(p);
+                !(is_limited && (is_bypass_domain || phone_blocked_100))
             })
             .collect();
 
@@ -3425,7 +3532,8 @@ async fn dispatch_outbound_connection(
             )
             .await;
             if let Ok((ref winner_path, _, _)) = race_res {
-                if !phone_blocked_100 || !is_phone_tethered_path(winner_path) {
+                let winner_limited = state.lock().await.is_path_limited_data(winner_path);
+                if !phone_blocked_100 || !winner_limited {
                     schedule_warm_pool_refill(
                         flow_id,
                         protocol.to_string(),
@@ -3477,8 +3585,9 @@ async fn dispatch_outbound_connection(
                 success: true,
             };
             s.record_flow_diagnostic(diag);
+            let selected_limited = s.is_path_limited_data(&selected_path);
             drop(s);
-            if streaming_mode && (!phone_blocked_100 || !is_phone_tethered_path(&selected_path)) {
+            if streaming_mode && (!phone_blocked_100 || !selected_limited) {
                 schedule_warm_pool_refill(
                     flow_id,
                     protocol.to_string(),
@@ -4491,10 +4600,13 @@ async fn run_health_maintenance(
     registry: &Arc<Mutex<WanPathRegistry>>,
     state: &Arc<Mutex<ProxyState>>,
 ) {
-    let ifaces = match interface_discovery::discover_interfaces() {
+    let classified = match interface_discovery::discover_interfaces_classified() {
         Ok(list) => list,
         Err(_) => return,
     };
+    let ifaces: Vec<network_core::NetworkInterface> =
+        classified.iter().map(|(i, _)| i.clone()).collect();
+    let overrides_snapshot = state.lock().await.metered_overrides.clone();
 
     let (paths_to_probe, removed_or_changed_ids) = {
         let mut reg = registry.lock().await;
@@ -4504,8 +4616,12 @@ async fn run_health_maintenance(
             .map(|p| (p.path_id.clone(), p.local_ip))
             .collect();
         reg.prune_stale_interfaces(&ifaces);
-        for iface in &ifaces {
-            reg.register_interface(iface);
+        for (iface, meta) in &classified {
+            reg.register_interface_with_classification(
+                iface,
+                meta.os_metered,
+                &overrides_snapshot,
+            );
         }
         let current = reg.list_paths();
         let current_ids: HashMap<String, IpAddr> = current
@@ -6277,5 +6393,118 @@ mod tests {
             s.record_flow_outcome_for_gen(cur_gen, false);
             assert!(s.is_boost_paused_now(), "Current-generation >2% error rate must still pause Boost");
         }
+    }
+
+    #[tokio::test]
+    async fn h1_metered_wifi_and_user_override_and_two_link_selection() {
+        // 1. OS-metered Wi-Fi hotspot (`kind=Wifi`, `is_metered=true`, plain name "Wi-Fi") must obey
+        //    80%/100% limits and safe-sites bypass just like Phone (USB).
+        let mut wifi_main = test_path("wan-eth", "Ethernet", 20.0, PathHealth::Healthy, true);
+        wifi_main.kind = network_core::InterfaceKind::Ethernet;
+        wifi_main.interface_id = "{eth-guid}".into();
+        wifi_main.is_metered = false;
+
+        let mut wifi_hotspot = test_path("wan-wifi-hot", "Wi-Fi", 40.0, PathHealth::Healthy, true);
+        wifi_hotspot.kind = network_core::InterfaceKind::Wifi;
+        wifi_hotspot.interface_id = "{wifi-hot-guid}".into();
+        wifi_hotspot.is_metered = true; // Set from OS NetworkCostType::Fixed/Variable
+
+        assert!(!is_metered_limited_path(&wifi_main));
+        assert!(is_metered_limited_path(&wifi_hotspot));
+
+        let mut reg = WanPathRegistry::new();
+        reg.insert_path_record(wifi_main.clone());
+        reg.insert_path_record(wifi_hotspot.clone());
+        let server = LocalProxyServer::new(
+            LocalProxyConfig {
+                auto_discovery: false,
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(reg)),
+        );
+        server
+            .set_reliability_settings(ReliabilitySettings {
+                safe_sites_wifi_only: true,
+                phone_daily_limit_mib: 10,
+                ..Default::default()
+            })
+            .await;
+        server
+            .seed_phone_data_usage(10 * 1_048_576, 10 * 1_048_576)
+            .await;
+
+        {
+            let mut s = server.state.lock().await;
+            let blocked = s.phone_usage_status().2;
+            assert!(blocked);
+            let paths = server.registry.lock().await.list_paths();
+            let allowed: Vec<WanPathRecord> = paths
+                .into_iter()
+                .filter(|p| !(s.is_path_limited_data(p) && blocked))
+                .collect();
+            assert_eq!(allowed.len(), 1);
+            assert_eq!(allowed[0].path_id, "wan-eth");
+
+            // User override OFF on metered Wi-Fi lifts limited-data restriction.
+            s.metered_overrides.insert("{wifi-hot-guid}".into(), false);
+            assert!(!s.is_path_limited_data(&wifi_hotspot));
+            // User override ON on Ethernet applies limited-data restriction + safe-sites bypass.
+            s.metered_overrides.insert("{eth-guid}".into(), true);
+            assert!(s.is_path_limited_data(&wifi_main));
+            drop(s);
+        }
+
+        // Verify dispatch_outbound_connection honors override=true on Ethernet for safe-site bypass
+        // even when only Ethernet is registered!
+        let mut eth_only = WanPathRegistry::new();
+        eth_only.insert_path_record(wifi_main.clone());
+        let eth_server = LocalProxyServer::new(LocalProxyConfig::default(), Arc::new(Mutex::new(eth_only)));
+        let mut ov = HashMap::new();
+        ov.insert("{eth-guid}".into(), true);
+        eth_server.set_metered_overrides(ov).await;
+        let err = dispatch_outbound_connection(
+            1234,
+            "HTTP CONNECT",
+            "netbanking.hdfcbank.com:443",
+            &eth_server.registry,
+            &eth_server.state,
+            Duration::from_secs(1),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect_err("overridden metered link must obey safe-sites bypass");
+        assert!(err.contains("Safe-site bypass"), "unexpected error: {err}");
+
+        // 2. Two-link selection (`set_selected_links`): with 3 healthy links, only the 2 selected IDs stay eligible.
+        let mut link3 = test_path("wan-usb", "Ethernet 3", 30.0, PathHealth::Healthy, true);
+        link3.interface_id = "{usb-guid}".into();
+        let mut three_reg = WanPathRegistry::new();
+        three_reg.insert_path_record(wifi_main);
+        three_reg.insert_path_record(wifi_hotspot);
+        three_reg.insert_path_record(link3);
+        let three_server = LocalProxyServer::new(
+            LocalProxyConfig {
+                auto_discovery: false,
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(three_reg)),
+        );
+        three_server
+            .set_selected_links(Some("{eth-guid}".into()), Some("{usb-guid}".into()))
+            .await;
+        let s3 = three_server.state.lock().await;
+        let all3 = three_server.registry.lock().await.list_paths();
+        let pair = s3.selected_link_ids.as_ref().unwrap();
+        let chosen: Vec<String> = all3
+            .into_iter()
+            .filter(|p| p.interface_id == pair.0 || p.interface_id == pair.1)
+            .map(|p| p.path_id)
+            .collect();
+        assert_eq!(chosen.len(), 2);
+        assert!(chosen.contains(&"wan-eth".to_string()));
+        assert!(chosen.contains(&"wan-usb".to_string()));
+        assert!(!chosen.contains(&"wan-wifi-hot".to_string()));
     }
 }

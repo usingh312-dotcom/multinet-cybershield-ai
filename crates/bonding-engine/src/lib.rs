@@ -22,12 +22,13 @@ pub use connection::{
 };
 pub use data_plane::{parse_and_validate_ip_packet, ClientDataPlane, DataPlaneTelemetry, FlowKey};
 pub use local_proxy::{
-    default_safe_bypass_domains, extract_registrable_domain, is_phone_tethered_path,
-    matches_bypass_domain, probe_wan_path_connectivity, AffinityMode, BondingPolicy,
-    FailoverRecord, FlowDiagnosticRecord, FlowExecutionSpan, LocalProxyConfig, LocalProxyServer,
-    LocalProxyTelemetry, PathFairState, ProxySchedulingPolicy, ReliabilitySettings, UsageProfile,
-    UsageProfileChangeRecord, WanConnectivityProbeResult, DEFAULT_AFFINITY_SMART_MAX_FLOWS,
-    DEFAULT_AFFINITY_WINDOW_SECS, DEFAULT_PHONE_DATA_CONFIRM_BYTES, DEFAULT_PROXY_ADDR,
+    default_safe_bypass_domains, extract_registrable_domain, is_metered_limited_path,
+    is_phone_tethered_path, matches_bypass_domain, probe_path_public_ip,
+    probe_wan_path_connectivity, AffinityMode, BondingPolicy, FailoverRecord, FlowDiagnosticRecord,
+    FlowExecutionSpan, LocalProxyConfig, LocalProxyServer, LocalProxyTelemetry, PathFairState,
+    ProxySchedulingPolicy, ReliabilitySettings, UsageProfile, UsageProfileChangeRecord,
+    WanConnectivityProbeResult, DEFAULT_AFFINITY_SMART_MAX_FLOWS, DEFAULT_AFFINITY_WINDOW_SECS,
+    DEFAULT_PHONE_DATA_CONFIRM_BYTES, DEFAULT_PROXY_ADDR,
 };
 pub use path_manager::{PathConfig, PathHealth, PathId, PathManager, PathStats};
 pub use prober::{ProbeResult, WanProber};

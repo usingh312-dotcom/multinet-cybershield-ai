@@ -124,6 +124,22 @@ pub struct TrafficMonitorStatusDto {
     pub source: &'static str,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectedLinksDto {
+    pub primary_interface_id: Option<String>,
+    pub secondary_interface_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionIndependenceDto {
+    pub status: String,
+    pub different_providers: Option<bool>,
+    pub message: Option<String>,
+    pub checked_count: usize,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceDto {
@@ -131,6 +147,12 @@ pub struct InterfaceDto {
     pub name: String,
     pub description: String,
     pub kind: String,
+    pub friendly_name: String,
+    pub is_metered: bool,
+    pub metered_source: network_core::MeteredSource,
+    pub os_metered: Option<bool>,
+    pub user_metered_override: Option<bool>,
+    pub metered_default: bool,
     pub interface_index: u32,
     pub is_up: bool,
     pub is_physical: bool,
@@ -189,6 +211,8 @@ pub struct DiagnosticsState {
     reliability_settings: Mutex<bonding_engine::ReliabilitySettings>,
     phone_usage: Mutex<PersistedPhoneUsage>,
     phone_usage_reset_gen: std::sync::atomic::AtomicU64,
+    metered_overrides: Mutex<HashMap<String, bool>>,
+    selected_links: Mutex<SelectedLinksDto>,
 }
 
 impl DiagnosticsState {
@@ -205,7 +229,25 @@ impl DiagnosticsState {
             reliability_settings: Mutex::new(bonding_engine::ReliabilitySettings::default()),
             phone_usage: Mutex::new(PersistedPhoneUsage::default()),
             phone_usage_reset_gen: std::sync::atomic::AtomicU64::new(0),
+            metered_overrides: Mutex::new(HashMap::new()),
+            selected_links: Mutex::new(SelectedLinksDto::default()),
         }
+    }
+
+    pub fn cached_metered_overrides(&self) -> HashMap<String, bool> {
+        lock(&self.metered_overrides).clone()
+    }
+
+    pub fn set_cached_metered_overrides(&self, next: HashMap<String, bool>) {
+        *lock(&self.metered_overrides) = next;
+    }
+
+    pub fn cached_selected_links(&self) -> SelectedLinksDto {
+        lock(&self.selected_links).clone()
+    }
+
+    pub fn set_cached_selected_links(&self, next: SelectedLinksDto) {
+        *lock(&self.selected_links) = next;
     }
 
     pub fn active_usage_profile(&self) -> bonding_engine::UsageProfile {
@@ -639,22 +681,33 @@ pub async fn get_traffic_history(
     Ok(samples)
 }
 
-#[tauri::command]
-pub fn list_network_interfaces() -> Result<Vec<InterfaceDto>, IpcError> {
-    let interfaces = interface_discovery::discover_interfaces()
-        .map_err(|e| IpcError::internal(format!("interface discovery failed: {e}")))?;
-    Ok(interfaces
+fn build_interface_dtos(
+    items: Vec<(NetworkInterface, interface_discovery::AdapterMetadata)>,
+    overrides: &HashMap<String, bool>,
+) -> Vec<InterfaceDto> {
+    items
         .into_iter()
-        .map(|interface| {
-            let kind = kind_label(Some(&interface), interface.if_type);
+        .map(|(interface, meta)| {
+            let user_override = overrides.get(&interface.id).copied();
+            let resolved = interface_discovery::resolve_metered_status(
+                meta.category,
+                meta.os_metered,
+                user_override,
+            );
             InterfaceDto {
                 id: interface.id,
                 name: interface.name,
                 description: interface.description,
-                kind,
+                kind: meta.category.as_str().to_string(),
+                friendly_name: meta.friendly_name,
+                is_metered: resolved.is_metered,
+                metered_source: resolved.source,
+                os_metered: meta.os_metered,
+                user_metered_override: user_override,
+                metered_default: resolved.default_metered,
                 interface_index: interface.interface_index,
                 is_up: interface.is_up,
-                is_physical: interface.is_physical,
+                is_physical: interface.is_physical && !meta.category.is_excluded(),
                 ipv4_addresses: interface
                     .addresses
                     .iter()
@@ -677,7 +730,17 @@ pub fn list_network_interfaces() -> Result<Vec<InterfaceDto>, IpcError> {
                 is_default_route: interface.is_default_route,
             }
         })
-        .collect())
+        .collect()
+}
+
+#[tauri::command]
+pub fn list_network_interfaces(
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+) -> Result<Vec<InterfaceDto>, IpcError> {
+    let interfaces = interface_discovery::discover_interfaces_classified()
+        .map_err(|e| IpcError::internal(format!("interface discovery failed: {e}")))?;
+    let overrides = state.cached_metered_overrides();
+    Ok(build_interface_dtos(interfaces, &overrides))
 }
 
 fn db_read(error: sqlx::Error) -> IpcError {
@@ -2051,6 +2114,36 @@ pub struct UpdateReliabilitySettingsRequest {
 const USAGE_PROFILE_SETTING_KEY: &str = "mode_a_usage_profile";
 const RELIABILITY_SETTINGS_KEY: &str = "mode_a_reliability_settings";
 const PHONE_USAGE_SETTING_KEY: &str = "mode_a_phone_usage";
+const METERED_OVERRIDES_SETTING_KEY: &str = "mode_a_metered_overrides";
+const SELECTED_LINKS_SETTING_KEY: &str = "mode_a_selected_links";
+
+pub async fn load_persisted_connection_preferences(
+    state: &Arc<DiagnosticsState>,
+    pool: &crate::db::DatabaseState,
+) -> Result<(), IpcError> {
+    let overrides: HashMap<String, bool> = crate::db::get_app_setting(pool, METERED_OVERRIDES_SETTING_KEY)
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?
+        .and_then(|raw| serde_json::from_str::<HashMap<String, bool>>(&raw).ok())
+        .unwrap_or_default();
+    state.set_cached_metered_overrides(overrides.clone());
+
+    let selected: SelectedLinksDto = crate::db::get_app_setting(pool, SELECTED_LINKS_SETTING_KEY)
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?
+        .and_then(|raw| serde_json::from_str::<SelectedLinksDto>(&raw).ok())
+        .unwrap_or_default();
+    state.set_cached_selected_links(selected.clone());
+
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.set_metered_overrides(overrides).await;
+        server
+            .set_selected_links(selected.primary_interface_id, selected.secondary_interface_id)
+            .await;
+    }
+    Ok(())
+}
 
 fn reliability_dto_from_engine(
     settings: &bonding_engine::ReliabilitySettings,
@@ -2258,6 +2351,13 @@ pub async fn try_auto_start_proxy(state: &Arc<DiagnosticsState>, port: u16) -> R
     server
         .seed_phone_data_usage(usage.daily_bytes, usage.monthly_bytes)
         .await;
+    server
+        .set_metered_overrides(state.cached_metered_overrides())
+        .await;
+    let selected = state.cached_selected_links();
+    server
+        .set_selected_links(selected.primary_interface_id, selected.secondary_interface_id)
+        .await;
     server.start().await.map_err(|e| e.to_string())?;
 
     {
@@ -2325,6 +2425,13 @@ pub async fn start_local_proxy(
     let usage = state.cached_phone_usage();
     server
         .seed_phone_data_usage(usage.daily_bytes, usage.monthly_bytes)
+        .await;
+    server
+        .set_metered_overrides(state.cached_metered_overrides())
+        .await;
+    let selected = state.cached_selected_links();
+    server
+        .set_selected_links(selected.primary_interface_id, selected.secondary_interface_id)
         .await;
     server.start().await.map_err(|e| IpcError::internal(e))?;
 
@@ -2630,6 +2737,168 @@ pub async fn clear_boost_pause(
         server.clear_boost_pause().await;
     }
     Ok(())
+}
+
+/// Persists and applies a per-interface `"Count this connection as limited data"` user override
+/// (`Some(true/false)` sets explicit override; `None` restores OS/category default).
+#[tauri::command]
+pub async fn set_interface_metered_override(
+    interface_id: String,
+    is_metered: Option<bool>,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<Vec<InterfaceDto>, IpcError> {
+    let trimmed = interface_id.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(IpcError::invalid_input("interfaceId is required"));
+    }
+    let mut overrides = state.cached_metered_overrides();
+    match is_metered {
+        Some(v) => {
+            overrides.insert(trimmed, v);
+        }
+        None => {
+            overrides.remove(&trimmed);
+        }
+    }
+    let json = serde_json::to_string(&overrides)
+        .map_err(|e| IpcError::internal(format!("failed to serialize metered overrides: {e}")))?;
+    crate::db::set_app_setting(&pool, METERED_OVERRIDES_SETTING_KEY, &json, &now_rfc3339())
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?;
+
+    state.set_cached_metered_overrides(overrides.clone());
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server.set_metered_overrides(overrides.clone()).await;
+    }
+
+    let interfaces = interface_discovery::discover_interfaces_classified()
+        .map_err(|e| IpcError::internal(format!("interface discovery failed: {e}")))?;
+    Ok(build_interface_dtos(interfaces, &overrides))
+}
+
+#[tauri::command]
+pub fn get_selected_links(
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+) -> Result<SelectedLinksDto, IpcError> {
+    Ok(state.cached_selected_links())
+}
+
+#[tauri::command]
+pub async fn set_selected_links(
+    primary_interface_id: Option<String>,
+    secondary_interface_id: Option<String>,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+    pool: tauri::State<'_, crate::db::DatabaseState>,
+) -> Result<SelectedLinksDto, IpcError> {
+    let clean = |v: Option<String>| {
+        v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let next = SelectedLinksDto {
+        primary_interface_id: clean(primary_interface_id),
+        secondary_interface_id: clean(secondary_interface_id),
+    };
+    if next.primary_interface_id.is_some()
+        && next.primary_interface_id == next.secondary_interface_id
+    {
+        return Err(IpcError::invalid_input(
+            "Primary and second connection must be different adapters",
+        ));
+    }
+    let json = serde_json::to_string(&next)
+        .map_err(|e| IpcError::internal(format!("failed to serialize selected links: {e}")))?;
+    crate::db::set_app_setting(&pool, SELECTED_LINKS_SETTING_KEY, &json, &now_rfc3339())
+        .await
+        .map_err(|e| IpcError::database_unavailable(e.to_string()))?;
+    state.set_cached_selected_links(next.clone());
+
+    let maybe_server = { lock(&state.local_proxy).as_ref().cloned() };
+    if let Some(server) = maybe_server {
+        server
+            .set_selected_links(
+                next.primary_interface_id.clone(),
+                next.secondary_interface_id.clone(),
+            )
+            .await;
+    }
+    Ok(next)
+}
+
+/// Verifies whether the two active connections egress via different internet providers
+/// using pinned TCP sockets without mutating routing or exposing full public IPs in UI text.
+#[tauri::command]
+pub async fn check_connection_independence(
+    interface_ids: Option<Vec<String>>,
+    state: tauri::State<'_, Arc<DiagnosticsState>>,
+) -> Result<ConnectionIndependenceDto, IpcError> {
+    let classified = interface_discovery::discover_interfaces_classified()
+        .map_err(|e| IpcError::internal(format!("interface discovery failed: {e}")))?;
+    let selected = state.cached_selected_links();
+    let requested_ids: Vec<String> = match interface_ids {
+        Some(list) if list.len() >= 2 => list,
+        _ => match (
+            selected.primary_interface_id.clone(),
+            selected.secondary_interface_id.clone(),
+        ) {
+            (Some(a), Some(b)) if a != b => vec![a, b],
+            _ => Vec::new(),
+        },
+    };
+
+    let mut reg = bonding_engine::WanPathRegistry::new();
+    let mut candidate_records = Vec::new();
+    for (iface, meta) in &classified {
+        if meta.category.is_excluded() || !iface.is_up || !iface.has_ipv4() {
+            continue;
+        }
+        if !requested_ids.is_empty() && !requested_ids.iter().any(|id| id == &iface.id) {
+            continue;
+        }
+        if let Some(pid) = reg.register_interface(iface) {
+            if let Some(rec) = reg.get_path(&pid).cloned() {
+                candidate_records.push(rec);
+            }
+        }
+    }
+    if candidate_records.len() < 2 {
+        return Ok(ConnectionIndependenceDto {
+            status: "unavailable".into(),
+            different_providers: None,
+            message: None,
+            checked_count: candidate_records.len(),
+        });
+    }
+    let pair = &candidate_records[..2];
+    let (res_a, res_b) = tokio::join!(
+        bonding_engine::probe_path_public_ip(&pair[0], Duration::from_secs(4)),
+        bonding_engine::probe_path_public_ip(&pair[1], Duration::from_secs(4)),
+    );
+    match (res_a, res_b) {
+        (Ok(ip_a), Ok(ip_b)) => {
+            let different = ip_a != ip_b;
+            Ok(ConnectionIndependenceDto {
+                status: if different {
+                    "independent".into()
+                } else {
+                    "shared".into()
+                },
+                different_providers: Some(different),
+                message: Some(if different {
+                    "Both connections use different internet providers".into()
+                } else {
+                    "These two connections share the same internet. Boost will not help.".into()
+                }),
+                checked_count: 2,
+            })
+        }
+        _ => Ok(ConnectionIndependenceDto {
+            status: "unavailable".into(),
+            different_providers: None,
+            message: None,
+            checked_count: 2,
+        }),
+    }
 }
 
 /// Retrieves real-time telemetry from the Direct Local Multi-WAN Proxy.

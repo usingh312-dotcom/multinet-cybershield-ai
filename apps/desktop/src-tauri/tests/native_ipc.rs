@@ -133,6 +133,13 @@ fn interface_inventory_command_returns_real_adapters() {
         assert!(interface["id"].is_string());
         assert!(interface["name"].is_string());
         assert!(interface["kind"].is_string());
+        assert!(interface["friendlyName"].is_string());
+        assert!(interface["isMetered"].is_boolean());
+        assert!(matches!(
+            interface["meteredSource"].as_str(),
+            Some("os_flag" | "user_override" | "unknown")
+        ));
+        assert!(interface["meteredDefault"].is_boolean());
         assert!(interface["isUp"].is_boolean());
         assert!(interface["isPhysical"].is_boolean());
         assert!(interface["ipv4Addresses"].is_array());
@@ -920,4 +927,69 @@ fn download_manager_ipc_commands_enforce_security_and_persist_settings() {
 
     let cleared = invoke_ok(&webview, "clear_completed_downloads", json!({}));
     assert_eq!(cleared, json!(0));
+}
+
+#[test]
+fn h1_metered_override_and_selected_links_ipc_persist_and_classify() {
+    let (_app, webview) = build_test_app();
+    let list = invoke_ok(&webview, "list_network_interfaces", json!({}))
+        .as_array()
+        .expect("list_network_interfaces array")
+        .clone();
+    let physical: Vec<_> = list
+        .into_iter()
+        .filter(|i| i["isPhysical"].as_bool() == Some(true))
+        .collect();
+    assert!(!physical.is_empty());
+
+    let target_id = physical[0]["id"].as_str().unwrap().to_string();
+    let overridden = invoke_ok(
+        &webview,
+        "set_interface_metered_override",
+        json!({ "interfaceId": target_id, "isMetered": true }),
+    );
+    let updated_entry = overridden
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"].as_str() == Some(&target_id))
+        .unwrap();
+    assert_eq!(updated_entry["isMetered"], json!(true));
+    assert_eq!(updated_entry["meteredSource"], json!("user_override"));
+
+    // Reject selecting identical interface twice.
+    let dup_err = invoke(
+        &webview,
+        "set_selected_links",
+        json!({ "primaryInterfaceId": target_id, "secondaryInterfaceId": target_id }),
+    )
+    .expect_err("same primary and secondary interface must be rejected");
+    assert_eq!(dup_err["code"], "invalid_input");
+
+    if physical.len() >= 2 {
+        let second_id = physical[1]["id"].as_str().unwrap().to_string();
+        let saved = invoke_ok(
+            &webview,
+            "set_selected_links",
+            json!({ "primaryInterfaceId": target_id, "secondaryInterfaceId": second_id }),
+        );
+        assert_eq!(saved["primaryInterfaceId"], json!(target_id));
+        assert_eq!(saved["secondaryInterfaceId"], json!(second_id));
+        let fetched = invoke_ok(&webview, "get_selected_links", json!({}));
+        assert_eq!(fetched, saved);
+    }
+
+    // Clear override cleanly back to OS/category default.
+    let cleared = invoke_ok(
+        &webview,
+        "set_interface_metered_override",
+        json!({ "interfaceId": target_id, "isMetered": null }),
+    );
+    let cleared_entry = cleared
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"].as_str() == Some(&target_id))
+        .unwrap();
+    assert_ne!(cleared_entry["meteredSource"], json!("user_override"));
 }

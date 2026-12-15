@@ -61,9 +61,37 @@ impl LinkProvider for DiagnosticsLinkProvider {
         if let Some(proxy) = maybe_proxy {
             let paths = proxy.list_paths().await;
             let rates = proxy.measured_path_throughputs_bps().await;
-            let mapped: Vec<LinkInfo> = paths
+            let overrides = self.diag.cached_metered_overrides();
+            let selected = self.diag.cached_selected_links();
+            let filtered_paths: Vec<bonding_engine::WanPathRecord> =
+                match (&selected.primary_interface_id, &selected.secondary_interface_id) {
+                    (Some(a), Some(b)) if a != b => {
+                        let matched: Vec<_> = paths
+                            .iter()
+                            .filter(|p| &p.interface_id == a || &p.interface_id == b)
+                            .cloned()
+                            .collect();
+                        if matched.is_empty() {
+                            paths
+                        } else {
+                            matched
+                        }
+                    }
+                    _ => paths,
+                };
+            let mapped: Vec<LinkInfo> = filtered_paths
                 .iter()
-                .map(|p| link_info_from_wan_path(p, rates.get(&p.path_id).copied()))
+                .map(|p| {
+                    let mut p_eff = p.clone();
+                    if let Some(&ov) = overrides.get(&p.interface_id) {
+                        p_eff.is_metered = ov;
+                    }
+                    let mut info = link_info_from_wan_path(&p_eff, rates.get(&p.path_id).copied());
+                    if let Some(&ov) = overrides.get(&p.interface_id) {
+                        info.is_phone = ov;
+                    }
+                    info
+                })
                 .collect();
             if !mapped.is_empty() {
                 return mapped;

@@ -230,6 +230,10 @@ pub fn build_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         diagnostics::set_reliability_settings,
         diagnostics::reset_phone_data_usage,
         diagnostics::clear_boost_pause,
+        diagnostics::set_interface_metered_override,
+        diagnostics::get_selected_links,
+        diagnostics::set_selected_links,
+        diagnostics::check_connection_independence,
         diagnostics::get_system_proxy_status,
         diagnostics::set_system_proxy_enabled,
         diagnostics::get_windows_autostart,
@@ -293,6 +297,9 @@ pub fn run() {
                 &diagnostics,
                 &database_state,
             ));
+            let _ = tauri::async_runtime::block_on(
+                diagnostics::load_persisted_connection_preferences(&diagnostics, &database_state),
+            );
             let _ = tauri::async_runtime::block_on(os_settings::restore_system_proxy_with(
                 &os_settings::WindowsRegistryBackend,
                 &database_state,

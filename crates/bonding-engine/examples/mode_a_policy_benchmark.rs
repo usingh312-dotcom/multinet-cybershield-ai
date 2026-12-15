@@ -1779,10 +1779,18 @@ async fn main() -> Result<(), String> {
             continue;
         }
         set_registry_availability(&registry, &[a.path_id.as_str()]).await;
-        let probe = probe_public_ip(proxy_addr).await;
+        let mut probe = probe_public_ip(proxy_addr).await;
+        if let Err(ref first_err) = probe {
+            eprintln!("  [precheck] {} public IP probe attempt 1 failed: {first_err}; retrying once...", a.name);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            probe = probe_public_ip(proxy_addr).await;
+        }
         let (reachable, masked, raw_opt) = match probe {
             Ok(ip) => (true, mask_public_ip(&ip), Some(ip)),
-            Err(_) => (false, "unreachable".to_string(), None),
+            Err(ref e) => {
+                eprintln!("  [precheck] {} public IP probe failed: {e}", a.name);
+                (false, "unreachable".to_string(), None)
+            }
         };
         raw_ips.push(raw_opt);
         descriptors.push(AdapterDescriptor {

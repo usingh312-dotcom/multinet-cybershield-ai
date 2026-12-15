@@ -97,9 +97,7 @@ export function classifyAdapterKind(iface: BackendInterface): AdapterCategoryKin
     desc.includes("tether") ||
     desc.includes("android") ||
     desc.includes("iphone") ||
-    name.includes("usb") ||
-    name.includes("ethernet 2") ||
-    name.includes("ethernet 3")
+    name.includes("usb")
   ) {
     return "usb_tether";
   }

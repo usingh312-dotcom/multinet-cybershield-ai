@@ -13,5 +13,11 @@ tracing.workspace = true
 tokio.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Required for GetAdaptersAddresses (IP Helper) and SOCKADDR parsing.
+# Required for GetAdaptersAddresses (IP Helper), SOCKADDR parsing, and WinRT NetworkCostType.
 windows-sys.workspace = true
+windows = { version = "0.62.2", features = [
+  "Foundation_Collections",
+  "Networking_Connectivity",
+  "Win32_Foundation",
+  "Win32_System_Com",
+] }

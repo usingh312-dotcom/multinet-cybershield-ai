@@ -27,7 +27,104 @@ pub enum InterfaceKind {
     Tunnel,
     Ppp,
     Virtual,
+    PeerShare,
     Other,
+}
+
+/// High-level user-facing connection classification derived from OS interface
+/// properties, NDIS physical medium, and hardware description.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterCategory {
+    Wifi,
+    Ethernet,
+    UsbTether,
+    MobileBroadband,
+    BluetoothPan,
+    Virtual,
+}
+
+impl AdapterCategory {
+    /// True when adapters of this category usually draw metered cellular/mobile data by default.
+    pub fn is_default_metered(self) -> bool {
+        matches!(
+            self,
+            Self::UsbTether | Self::MobileBroadband | Self::BluetoothPan
+        )
+    }
+
+    pub fn is_excluded(self) -> bool {
+        matches!(self, Self::Virtual)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Wifi => "wifi",
+            Self::Ethernet => "ethernet",
+            Self::UsbTether => "usb_tether",
+            Self::MobileBroadband => "mobile_broadband",
+            Self::BluetoothPan => "bluetooth_pan",
+            Self::Virtual => "virtual",
+        }
+    }
+}
+
+/// Provenance of the effective metered flag exposed in the desktop UI.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MeteredSource {
+    OsFlag,
+    UserOverride,
+    #[default]
+    Unknown,
+}
+
+const HOTSPOT_PROFILE_KEYWORDS: &[&str] = &[
+    "hotspot",
+    "iphone",
+    "android",
+    "pixel",
+    "oneplus",
+    "galaxy",
+    "samsung",
+    "xiaomi",
+    "redmi",
+    "poco",
+    "realme",
+    "vivo",
+    "oppo",
+    "nothing phone",
+    "moto",
+    "tether",
+];
+
+/// Maps classified category + optional OS profile/metered state to a concise user-facing label.
+pub fn friendly_connection_label(
+    category: AdapterCategory,
+    profile_name: Option<&str>,
+    os_metered: Option<bool>,
+    name: &str,
+    description: &str,
+) -> String {
+    match category {
+        AdapterCategory::UsbTether => "Phone (USB)".to_string(),
+        AdapterCategory::MobileBroadband => "Mobile data".to_string(),
+        AdapterCategory::BluetoothPan => "Bluetooth".to_string(),
+        AdapterCategory::Ethernet => "Ethernet".to_string(),
+        AdapterCategory::Virtual => "Virtual".to_string(),
+        AdapterCategory::Wifi => {
+            let hotspot_hint = profile_name
+                .into_iter()
+                .chain([name, description])
+                .map(|s| s.to_ascii_lowercase())
+                .any(|s| HOTSPOT_PROFILE_KEYWORDS.iter().any(|kw| s.contains(kw)));
+            if os_metered == Some(true) || hotspot_hint {
+                "Phone hotspot".to_string()
+            } else {
+                "Wi-Fi".to_string()
+            }
+        }
+    }
 }
 
 /// Normalized operational status.
@@ -70,6 +167,10 @@ pub struct NetworkInterface {
     /// True when the adapter looks like a physical (non-virtual, non-tunnel)
     /// link suitable for path bonding.
     pub is_physical: bool,
+    /// Interface metric for IPv4 routing table priority.
+    pub ipv4_metric: Option<u32>,
+    /// True when this interface carries the active default route to the internet.
+    pub is_default_route: bool,
 }
 
 impl NetworkInterface {
@@ -92,7 +193,7 @@ impl NetworkInterface {
     /// least one usable address. Loopback, tunnel and virtual adapters are
     /// excluded regardless of their operational state.
     pub fn is_eligible_for_bonding(&self) -> bool {
-        self.is_physical
+        (self.is_physical || self.kind == InterfaceKind::PeerShare)
             && self.is_up
             && self.kind != InterfaceKind::Loopback
             && self.kind != InterfaceKind::Tunnel
@@ -204,6 +305,8 @@ impl NetworkPlatform for MockNetworkPlatform {
             transmit_link_speed_bps: None,
             receive_link_speed_bps: None,
             is_physical: false,
+            ipv4_metric: None,
+            is_default_route: false,
         })
     }
 
@@ -257,6 +360,8 @@ mod tests {
             transmit_link_speed_bps: None,
             receive_link_speed_bps: None,
             is_physical,
+            ipv4_metric: Some(25),
+            is_default_route: false,
         }
     }
 

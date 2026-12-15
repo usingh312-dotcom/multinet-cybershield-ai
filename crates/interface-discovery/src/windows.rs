@@ -2,14 +2,16 @@
 //!
 //! The API is read-only. All values come from the OS; nothing is synthesized.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 
 use network_core::{InterfaceDiscovery, NetworkError, NetworkInterface, OperationalStatus};
 use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_INCLUDE_PREFIX,
-    IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_GATEWAY_ADDRESS_LH, IP_ADAPTER_UNICAST_ADDRESS_LH,
+    FreeMibTable, GetAdaptersAddresses, GetBestRoute, GetIfTable2, GAA_FLAG_INCLUDE_GATEWAYS,
+    GAA_FLAG_INCLUDE_PREFIX, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_GATEWAY_ADDRESS_LH,
+    IP_ADAPTER_UNICAST_ADDRESS_LH, MIB_IF_TABLE2, MIB_IPFORWARDROW,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::{
     IfOperStatusDormant, IfOperStatusDown, IfOperStatusLowerLayerDown, IfOperStatusNotPresent,
@@ -19,7 +21,25 @@ use windows_sys::Win32::Networking::WinSock::{
     AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
 };
 
-use crate::{classify_if_type, is_physical_link, looks_virtual};
+use crate::{
+    classify_if_type, classify_network_interface, is_physical_link_with_medium, looks_virtual,
+    AdapterMetadata,
+};
+
+/// Queries the Windows IP Helper routing table for the best route to the public internet (8.8.8.8)
+/// to determine which local network interface currently holds the primary default route.
+pub fn get_default_route_interface_index() -> Option<u32> {
+    unsafe {
+        let mut best_route: MIB_IPFORWARDROW = std::mem::zeroed();
+        // Destination 8.8.8.8 in network byte order: 0x08080808
+        let dest: u32 = 0x08080808;
+        if GetBestRoute(dest, 0, &mut best_route) == 0 {
+            Some(best_route.dwForwardIfIndex)
+        } else {
+            None
+        }
+    }
+}
 
 pub struct WindowsInterfaceDiscovery;
 
@@ -29,9 +49,139 @@ impl InterfaceDiscovery for WindowsInterfaceDiscovery {
     }
 }
 
-/// Query the OS for every adapter address entry.
+#[derive(Debug, Clone)]
+struct OsProfileInfo {
+    os_metered: Option<bool>,
+    profile_name: Option<String>,
+}
+
+fn normalize_guid_key(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .to_ascii_lowercase()
+}
+
+fn query_ndis_physical_media() -> HashMap<u32, i32> {
+    let mut media = HashMap::new();
+    unsafe {
+        let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+        if GetIfTable2(&mut table) != 0 || table.is_null() {
+            return media;
+        }
+        let rows = std::slice::from_raw_parts(
+            (&*table).Table.as_ptr(),
+            (&*table).NumEntries as usize,
+        );
+        for row in rows {
+            media.insert(row.InterfaceIndex, row.PhysicalMediumType);
+        }
+        FreeMibTable(table as *const core::ffi::c_void);
+    }
+    media
+}
+
+fn query_windows_connection_costs_impl() -> HashMap<String, OsProfileInfo> {
+    use windows::Networking::Connectivity::{
+        NetworkConnectivityLevel, NetworkCostType, NetworkInformation,
+    };
+
+    let mut result = HashMap::new();
+    if let Ok(profiles) = NetworkInformation::GetConnectionProfiles() {
+        for profile in &profiles {
+            let Ok(level) = profile.GetNetworkConnectivityLevel() else {
+                continue;
+            };
+            if level == NetworkConnectivityLevel::None {
+                continue;
+            }
+            let Ok(adapter) = profile.NetworkAdapter() else {
+                continue;
+            };
+            let Ok(guid) = adapter.NetworkAdapterId() else {
+                continue;
+            };
+            let guid_key = normalize_guid_key(&format!("{guid:?}"));
+            let os_metered = profile
+                .GetConnectionCost()
+                .ok()
+                .and_then(|cost| cost.NetworkCostType().ok())
+                .and_then(|cost_type| match cost_type {
+                    NetworkCostType::Fixed | NetworkCostType::Variable => Some(true),
+                    NetworkCostType::Unrestricted => Some(false),
+                    _ => None,
+                });
+            let profile_name = profile
+                .ProfileName()
+                .ok()
+                .map(|s| s.to_string())
+                .filter(|s| !s.trim().is_empty());
+            result.insert(
+                guid_key,
+                OsProfileInfo {
+                    os_metered,
+                    profile_name,
+                },
+            );
+        }
+    }
+    result
+}
+
+/// Runs WinRT `NetworkInformation` queries on a single persistent MTA worker thread so COM
+/// never initializes/uninitializes repeatedly on shared UI/runtime threads.
+fn query_windows_connection_costs() -> HashMap<String, OsProfileInfo> {
+    use std::sync::{mpsc, OnceLock};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+    static WORKER: OnceLock<mpsc::SyncSender<mpsc::SyncSender<HashMap<String, OsProfileInfo>>>> =
+        OnceLock::new();
+    let sender = WORKER.get_or_init(|| {
+        let (tx, rx) =
+            mpsc::sync_channel::<mpsc::SyncSender<HashMap<String, OsProfileInfo>>>(16);
+        let _ = std::thread::Builder::new()
+            .name("winrt-network-cost".into())
+            .spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                while let Ok(reply) = rx.recv() {
+                    let map = query_windows_connection_costs_impl();
+                    let _ = reply.send(map);
+                }
+            });
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    if sender.send(reply_tx).is_err() {
+        return HashMap::new();
+    }
+    reply_rx.recv().unwrap_or_default()
+}
+
+/// Query the OS for every adapter address entry (fast IP Helper + NDIS medium path, zero COM).
 pub fn enumerate() -> Result<Vec<NetworkInterface>, NetworkError> {
+    Ok(discover_interfaces_internal(false)?
+        .into_iter()
+        .map(|(iface, _)| iface)
+        .collect())
+}
+
+/// Query the OS for every adapter together with real NDIS classification and Windows cost flags.
+pub fn discover_interfaces_classified(
+) -> Result<Vec<(NetworkInterface, AdapterMetadata)>, NetworkError> {
+    discover_interfaces_internal(true)
+}
+
+fn discover_interfaces_internal(
+    include_os_costs: bool,
+) -> Result<Vec<(NetworkInterface, AdapterMetadata)>, NetworkError> {
     let mut size: u32 = 16 * 1024;
+    let ndis_media = query_ndis_physical_media();
+    let os_costs = if include_os_costs {
+        query_windows_connection_costs()
+    } else {
+        HashMap::new()
+    };
+    let default_route_idx = get_default_route_interface_index();
     for _ in 0..5 {
         // `Vec<u64>` guarantees alignment for the adapter structures.
         let mut buffer: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
@@ -50,7 +200,7 @@ pub fn enumerate() -> Result<Vec<NetworkInterface>, NetworkError> {
                 let first = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
                 // SAFETY: the OS returned success, so the buffer holds a valid
                 // linked list of adapter structures.
-                return Ok(unsafe { collect(first) });
+                return Ok(unsafe { collect(first, &ndis_media, &os_costs, default_route_idx) });
             }
             ERROR_BUFFER_OVERFLOW => continue,
             code => {
@@ -66,10 +216,15 @@ pub fn enumerate() -> Result<Vec<NetworkInterface>, NetworkError> {
     ))
 }
 
-unsafe fn collect(mut current: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<NetworkInterface> {
+unsafe fn collect(
+    mut current: *const IP_ADAPTER_ADDRESSES_LH,
+    ndis_media: &HashMap<u32, i32>,
+    os_costs: &HashMap<String, OsProfileInfo>,
+    default_route_idx: Option<u32>,
+) -> Vec<(NetworkInterface, AdapterMetadata)> {
     let mut interfaces = Vec::new();
     while !current.is_null() {
-        if let Some(interface) = convert(current) {
+        if let Some(interface) = convert(current, ndis_media, os_costs, default_route_idx) {
             interfaces.push(interface);
         }
         current = (*current).Next as *const IP_ADAPTER_ADDRESSES_LH;
@@ -77,7 +232,12 @@ unsafe fn collect(mut current: *const IP_ADAPTER_ADDRESSES_LH) -> Vec<NetworkInt
     interfaces
 }
 
-unsafe fn convert(adapter: *const IP_ADAPTER_ADDRESSES_LH) -> Option<NetworkInterface> {
+unsafe fn convert(
+    adapter: *const IP_ADAPTER_ADDRESSES_LH,
+    ndis_media: &HashMap<u32, i32>,
+    os_costs: &HashMap<String, OsProfileInfo>,
+    default_route_idx: Option<u32>,
+) -> Option<(NetworkInterface, AdapterMetadata)> {
     let adapter = &*adapter;
 
     let interface_index = adapter.Anonymous1.Anonymous.IfIndex;
@@ -88,17 +248,29 @@ unsafe fn convert(adapter: *const IP_ADAPTER_ADDRESSES_LH) -> Option<NetworkInte
         return None;
     }
 
+    let id = c_string(adapter.AdapterName);
     let kind = classify_if_type(adapter.IfType);
     let mac_address = mac_string(&adapter.PhysicalAddress, adapter.PhysicalAddressLength);
-    let physical = is_physical_link(
+    let ndis_medium = ndis_media.get(&interface_index).copied();
+    let physical = is_physical_link_with_medium(
         kind,
+        adapter.IfType,
         adapter.PhysicalAddressLength as usize,
         looks_virtual(&description, &name),
+        ndis_medium,
+        &name,
+        &description,
     );
     let operational_status = map_oper_status(adapter.OperStatus);
+    let is_default_route = default_route_idx == Some(interface_index);
+    let ipv4_metric = if adapter.Ipv4Metric > 0 {
+        Some(adapter.Ipv4Metric)
+    } else {
+        None
+    };
 
-    Some(NetworkInterface {
-        id: c_string(adapter.AdapterName),
+    let iface = NetworkInterface {
+        id: id.clone(),
         name,
         description,
         kind,
@@ -114,7 +286,17 @@ unsafe fn convert(adapter: *const IP_ADAPTER_ADDRESSES_LH) -> Option<NetworkInte
         transmit_link_speed_bps: nonzero_u64(adapter.TransmitLinkSpeed),
         receive_link_speed_bps: nonzero_u64(adapter.ReceiveLinkSpeed),
         is_physical: physical,
-    })
+        ipv4_metric,
+        is_default_route,
+    };
+    let os_info = os_costs.get(&normalize_guid_key(&id));
+    let meta = classify_network_interface(
+        &iface,
+        ndis_medium,
+        os_info.and_then(|o| o.os_metered),
+        os_info.and_then(|o| o.profile_name.clone()),
+    );
+    Some((iface, meta))
 }
 
 unsafe fn unicast_addresses(mut address: *mut IP_ADAPTER_UNICAST_ADDRESS_LH) -> Vec<IpAddr> {
@@ -279,14 +461,23 @@ mod tests {
     }
 
     #[test]
-    fn reports_gateways_when_available() {
-        let interfaces = WindowsInterfaceDiscovery.discover_interfaces().unwrap();
-        for interface in interfaces
-            .iter()
-            .filter(|interface| !interface.gateways.is_empty())
-        {
-            println!("gateway for {}: {:?}", interface.name, interface.gateways);
+    fn inspects_default_route() {
+        let default_idx = get_default_route_interface_index();
+        println!("default route interface index: {default_idx:?}");
+        if let Some(idx) = default_idx {
+            assert!(idx > 0);
         }
-        // Gateways are optional; this test only exercises the walk.
+    }
+
+    #[test]
+    fn classifies_real_windows_interfaces_with_os_cost() {
+        let items = discover_interfaces_classified().expect("classified discovery should succeed");
+        assert!(!items.is_empty());
+        for (iface, meta) in &items {
+            println!("{} [{}] => {:?}", iface.name, iface.description, meta);
+        }
+        assert!(items
+            .iter()
+            .any(|(i, m)| i.is_up && i.is_physical && m.category == network_core::AdapterCategory::Wifi));
     }
 }

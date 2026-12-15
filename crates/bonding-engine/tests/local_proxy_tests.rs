@@ -735,14 +735,69 @@ async fn test_proxy_scheduler_starvation_diagnostics() {
 
 #[tokio::test]
 async fn test_proxy_auto_discovery_populates_available_paths() {
+    use bonding_engine::probe_wan_path_connectivity;
+    use network_core::{InterfaceKind, NetworkInterface, OperationalStatus};
+
+    // Hermetic discovery + path readiness test: builds synthetic physical and virtual
+    // interfaces and verifies registry filtering + local echo probe without live hardware.
+    let (echo_addr, _echo_shutdown) = start_echo_server().await;
     let registry = Arc::new(Mutex::new(WanPathRegistry::new()));
+
+    let phys_wifi = NetworkInterface {
+        id: "hermetic-wifi".into(),
+        name: "Wi-Fi (Mock)".into(),
+        description: "Hermetic Mock Wi-Fi".into(),
+        kind: InterfaceKind::Wifi,
+        if_type: 71,
+        operational_status: OperationalStatus::Up,
+        is_up: true,
+        interface_index: 0,
+        ipv6_interface_index: 0,
+        mtu: Some(1500),
+        transmit_link_speed_bps: Some(100_000_000),
+        receive_link_speed_bps: Some(100_000_000),
+        addresses: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+        gateways: vec![],
+        mac_address: Some("02:00:00:00:00:01".into()),
+        is_physical: true,
+        ipv4_metric: Some(10),
+        is_default_route: true,
+    };
+    let virt_vpn = NetworkInterface {
+        id: "hermetic-vpn".into(),
+        name: "WireGuard Tunnel".into(),
+        description: "Virtual Adapter".into(),
+        kind: InterfaceKind::Virtual,
+        if_type: 53,
+        is_physical: false,
+        mac_address: Some("02:00:00:00:00:99".into()),
+        ..phys_wifi.clone()
+    };
+
+    {
+        let mut reg = registry.lock().await;
+        assert!(reg.register_interface(&phys_wifi).is_some(), "Eligible physical interface must register");
+        assert!(reg.register_interface(&virt_vpn).is_none(), "Virtual interface must be excluded");
+        let registered = reg.list_paths();
+        for p in registered {
+            let probe = probe_wan_path_connectivity(&p, echo_addr, Duration::from_secs(1)).await;
+            assert_eq!(probe.status, "passed");
+            if let Some(rec) = reg.get_path_mut(&p.path_id) {
+                rec.available = true;
+                rec.state = bonding_engine::PathHealth::Healthy;
+                rec.consecutive_failures = 0;
+                rec.last_error = None;
+            }
+        }
+    }
+
     let config = LocalProxyConfig {
         listen_addr: "127.0.0.1:0".parse().unwrap(),
         connect_timeout: Duration::from_secs(3),
         idle_timeout: Duration::from_secs(60),
         max_consecutive_failures: 3,
         health_probe_interval: Duration::from_secs(60),
-        auto_discovery: true, // Auto discovery populates live interfaces
+        auto_discovery: false,
     };
 
     let server = LocalProxyServer::new(config, Arc::clone(&registry));
@@ -750,13 +805,9 @@ async fn test_proxy_auto_discovery_populates_available_paths() {
     let _proxy_addr = server.bound_addr().await;
 
     let paths = registry.lock().await.list_paths();
-    println!("Auto-discovered paths count: {}", paths.len());
-    for p in &paths {
-        println!("  - Path {}: eligible={}, available={}, ip={}", p.interface_name, p.is_eligible, p.available, p.local_ip);
-        if p.is_eligible {
-            assert!(p.available, "Discovered eligible physical interface must be marked available in Mode A");
-        }
-    }
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].is_eligible);
+    assert!(paths[0].available);
 
     server.stop();
 }

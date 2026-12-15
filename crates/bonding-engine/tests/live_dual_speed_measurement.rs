@@ -163,6 +163,7 @@ async fn download_stream_timed(
 }
 
 #[tokio::test]
+#[ignore = "Requires 2 live physical WAN adapters and internet access"]
 async fn test_measure_live_dual_wan_throughput() {
     println!("\n==================================================================");
     println!("     MULTINET CYBERSHIELD AI — LIVE DUAL-WAN SPEED TEST");

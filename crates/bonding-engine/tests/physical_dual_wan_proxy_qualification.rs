@@ -119,6 +119,7 @@ fn discover_live_physical_wans() -> Vec<PhysicalAdapterInfo> {
 }
 
 #[tokio::test]
+#[ignore = "Requires 2 live physical WAN adapters and internet access"]
 async fn test_live_physical_dual_wan_strict_socket_egress() {
     println!("\n=== MultiNet CyberShield AI: Phase 7 Live Physical Dual-WAN Qualification ===");
 

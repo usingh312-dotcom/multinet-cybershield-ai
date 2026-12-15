@@ -9,7 +9,8 @@
 //!     --modes single_a --profile large --rounds 1 --duration-secs 8 --idle-secs 3 --output-tag plumbing
 
 use bonding_engine::local_proxy::{
-    LocalProxyConfig, LocalProxyServer, ProxySchedulingPolicy, UsageProfile,
+    AffinityMode, LocalProxyConfig, LocalProxyServer, ProxySchedulingPolicy, ReliabilitySettings,
+    UsageProfile,
 };
 use bonding_engine::wan_registry::{WanPathRecord, WanPathRegistry, WanPolicy};
 use bonding_engine::PathHealth;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 const TARGET_BASE_URL: &str = "https://speed.cloudflare.com/__down";
+const UPLOAD_TARGET_URL: &str = "https://speed.cloudflare.com/__up";
 const TRACE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
 const SMALL_CHUNK_BYTES: usize = 524_288; // 512 KiB
 const LARGE_CHUNK_BYTES: usize = 4_194_304; // 4 MiB
@@ -39,6 +41,8 @@ enum Workload {
     SingleConn,
     MultiConn,
     Streaming,
+    UploadSingle,
+    UploadMulti,
 }
 
 impl Workload {
@@ -47,7 +51,13 @@ impl Workload {
             Workload::SingleConn => "single-conn",
             Workload::MultiConn => "multi-conn",
             Workload::Streaming => "streaming",
+            Workload::UploadSingle => "upload-single",
+            Workload::UploadMulti => "upload-multi",
         }
+    }
+
+    fn is_upload(self) -> bool {
+        matches!(self, Workload::UploadSingle | Workload::UploadMulti)
     }
 }
 
@@ -89,6 +99,7 @@ enum TrialMode {
     SingleA,
     SingleB,
     Adaptive,
+    AdaptiveAffinityOff,
     BalancedEqualShare,
     RoundRobin,
 }
@@ -104,13 +115,16 @@ impl TrialMode {
 
     fn from_slug(s: &str) -> Result<Self, String> {
         match s.trim().to_lowercase().as_str() {
-            "single_a" => Ok(TrialMode::SingleA),
-            "single_b" => Ok(TrialMode::SingleB),
-            "adaptive" => Ok(TrialMode::Adaptive),
+            "single_a" | "wifi-only" | "wifi_only" => Ok(TrialMode::SingleA),
+            "single_b" | "eth2-only" | "eth2_only" => Ok(TrialMode::SingleB),
+            "adaptive" | "mode-a" | "mode_a" => Ok(TrialMode::Adaptive),
+            "adaptive_affinity_off" | "mode-a-affinity-off" | "mode_a_affinity_off" => {
+                Ok(TrialMode::AdaptiveAffinityOff)
+            }
             "balanced_equal_share" => Ok(TrialMode::BalancedEqualShare),
             "round_robin" => Ok(TrialMode::RoundRobin),
             other => Err(format!(
-                "invalid mode '{other}' (expected single_a,single_b,adaptive,balanced_equal_share,round_robin)"
+                "invalid mode '{other}' (expected single_a,single_b,adaptive,adaptive_affinity_off,balanced_equal_share,round_robin)"
             )),
         }
     }
@@ -120,6 +134,7 @@ impl TrialMode {
             TrialMode::SingleA => "single_a",
             TrialMode::SingleB => "single_b",
             TrialMode::Adaptive => "adaptive",
+            TrialMode::AdaptiveAffinityOff => "adaptive_affinity_off",
             TrialMode::BalancedEqualShare => "balanced_equal_share",
             TrialMode::RoundRobin => "round_robin",
         }
@@ -127,18 +142,29 @@ impl TrialMode {
 
     fn policy(self) -> ProxySchedulingPolicy {
         match self {
-            TrialMode::SingleA | TrialMode::SingleB | TrialMode::Adaptive => {
-                ProxySchedulingPolicy::Adaptive
-            }
+            TrialMode::SingleA
+            | TrialMode::SingleB
+            | TrialMode::Adaptive
+            | TrialMode::AdaptiveAffinityOff => ProxySchedulingPolicy::Adaptive,
             TrialMode::BalancedEqualShare => ProxySchedulingPolicy::BalancedEqualShare,
             TrialMode::RoundRobin => ProxySchedulingPolicy::RoundRobin,
+        }
+    }
+
+    fn affinity_mode(self) -> AffinityMode {
+        match self {
+            TrialMode::AdaptiveAffinityOff => AffinityMode::Off,
+            _ => AffinityMode::Smart,
         }
     }
 
     fn is_dual(self) -> bool {
         matches!(
             self,
-            TrialMode::Adaptive | TrialMode::BalancedEqualShare | TrialMode::RoundRobin
+            TrialMode::Adaptive
+                | TrialMode::AdaptiveAffinityOff
+                | TrialMode::BalancedEqualShare
+                | TrialMode::RoundRobin
         )
     }
 }
@@ -165,6 +191,9 @@ struct CliConfig {
     expect_upstream: Option<ExpectedUpstream>,
     max_adapter_b_mib: u64,
     prior_adapter_b_mib: f64,
+    upload_mib: u64,
+    preflight_only: bool,
+    no_bookend: bool,
     list_adapters: bool,
     show_help: bool,
 }
@@ -209,6 +238,9 @@ fn parse_cli() -> Result<CliConfig, String> {
         expect_upstream: None,
         max_adapter_b_mib: 2400,
         prior_adapter_b_mib: 0.0,
+        upload_mib: 16,
+        preflight_only: false,
+        no_bookend: false,
         list_adapters: false,
         show_help: false,
     };
@@ -230,6 +262,20 @@ fn parse_cli() -> Result<CliConfig, String> {
             "--list-adapters" => {
                 cfg.list_adapters = true;
                 i += 1;
+            }
+            "--preflight-only" => {
+                cfg.preflight_only = true;
+                i += 1;
+            }
+            "--no-bookend" => {
+                cfg.no_bookend = true;
+                i += 1;
+            }
+            "--upload-mib" => {
+                cfg.upload_mib = next_val(i)?
+                    .parse()
+                    .map_err(|e| format!("invalid --upload-mib: {e}"))?;
+                i += 2;
             }
             "--max-adapter-b-mib" => {
                 cfg.max_adapter_b_mib = next_val(i)?
@@ -262,9 +308,11 @@ fn parse_cli() -> Result<CliConfig, String> {
                     "single-conn" | "single_conn" => Workload::SingleConn,
                     "multi-conn" | "multi_conn" => Workload::MultiConn,
                     "streaming" => Workload::Streaming,
+                    "upload-single" | "upload_single" => Workload::UploadSingle,
+                    "upload-multi" | "upload_multi" => Workload::UploadMulti,
                     other => {
                         return Err(format!(
-                            "invalid --workload '{other}' (use single-conn|multi-conn|streaming)"
+                            "invalid --workload '{other}' (use single-conn|multi-conn|streaming|upload-single|upload-multi)"
                         ))
                     }
                 };
@@ -732,6 +780,7 @@ async fn set_registry_availability(
 #[derive(Debug, Default)]
 struct WorkerCounters {
     app_rx_bytes: AtomicU64,
+    app_tx_bytes: AtomicU64,
     req_ok: AtomicU64,
     req_http_429: AtomicU64,
     req_http_other: AtomicU64,
@@ -766,6 +815,7 @@ struct SecondSample {
     eth_inflight: usize,
     floor_guard_forced_total: u64,
     floor_guard_explore_total: u64,
+    boost_paused: bool,
     req_ok: u64,
     req_fail: u64,
     req_cancelled: u64,
@@ -828,6 +878,17 @@ struct TrialResult {
     eth_max_inflight: usize,
     floor_guard_forced_total: u64,
     floor_guard_explore_total: u64,
+    boost_pause_count: u64,
+    boost_pause_events: Vec<String>,
+    app_tx_bytes_total: u64,
+    proxy_wifi_tx_bytes: u64,
+    proxy_eth_tx_bytes: u64,
+    os_wifi_tx_bytes: u64,
+    os_eth_tx_bytes: u64,
+    app_tx_mbps: f64,
+    os_wifi_tx_mbps: f64,
+    os_eth_tx_mbps: f64,
+    os_net_total_tx_mbps: f64,
     req_ok: u64,
     req_http_429: u64,
     req_http_other: u64,
@@ -974,6 +1035,11 @@ async fn run_single_trial(
     set_registry_availability(registry, &enabled_ids).await;
     proxy.set_scheduling_policy(mode.policy()).await;
     proxy.set_usage_profile(cfg.usage_profile).await;
+    let rel = ReliabilitySettings {
+        affinity_mode: mode.affinity_mode(),
+        ..ReliabilitySettings::default()
+    };
+    proxy.set_reliability_settings(rel).await;
     proxy.reset_scheduler_state_for_benchmark().await;
 
     let a_id = adapter_a.map(|a| a.path_id.as_str()).unwrap_or("");
@@ -982,6 +1048,8 @@ async fn run_single_trial(
     let base_tel = proxy.snapshot_telemetry().await;
     let base_wifi_rx = base_tel.per_path_rx_bytes.get(a_id).copied().unwrap_or(0);
     let base_eth_rx = base_tel.per_path_rx_bytes.get(b_id).copied().unwrap_or(0);
+    let base_wifi_tx = base_tel.per_path_tx_bytes.get(a_id).copied().unwrap_or(0);
+    let base_eth_tx = base_tel.per_path_tx_bytes.get(b_id).copied().unwrap_or(0);
     let base_wifi_flows = base_tel.per_path_total_flows.get(a_id).copied().unwrap_or(0);
     let base_eth_flows = base_tel.per_path_total_flows.get(b_id).copied().unwrap_or(0);
     let mut seen_span_ids: HashMap<u64, bool> = base_tel
@@ -995,20 +1063,38 @@ async fn run_single_trial(
     let (mut prev_os_w_in, mut prev_os_w_out) = read_pair(&os_start, adapter_a);
     let (mut prev_os_e_in, mut prev_os_e_out) = read_pair(&os_start, adapter_b);
     let start_os_w_in = prev_os_w_in;
+    let start_os_w_out = prev_os_w_out;
     let start_os_e_in = prev_os_e_in;
+    let start_os_e_out = prev_os_e_out;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let workers_done = Arc::new(AtomicU64::new(0));
     let counters = Arc::new(WorkerCounters::default());
     let expected_bytes: u64 = match cfg.workload {
         Workload::Streaming => STREAMING_SEGMENT_BYTES as u64,
         Workload::SingleConn | Workload::MultiConn => cfg.profile.chunk_bytes() as u64,
+        Workload::UploadSingle | Workload::UploadMulti => {
+            let total = cfg.upload_mib.saturating_mul(1024 * 1024);
+            if cfg.workload == Workload::UploadMulti {
+                (total / cfg.workers.max(1) as u64).max(1024 * 1024)
+            } else {
+                total.max(1024 * 1024)
+            }
+        }
     };
     let effective_workers = match cfg.workload {
-        Workload::SingleConn | Workload::Streaming => 1,
-        Workload::MultiConn => cfg.workers,
+        Workload::SingleConn | Workload::Streaming | Workload::UploadSingle => 1,
+        Workload::MultiConn | Workload::UploadMulti => cfg.workers,
     };
-    let use_cf_query = cfg.target_url.contains("speed.cloudflare.com/__down");
-    let url = if use_cf_query {
+    let is_upload = cfg.workload.is_upload();
+    let use_cf_query = !is_upload && cfg.target_url.contains("speed.cloudflare.com/__down");
+    let url = if is_upload {
+        if cfg.target_url == TARGET_BASE_URL {
+            UPLOAD_TARGET_URL.to_string()
+        } else {
+            cfg.target_url.clone()
+        }
+    } else if use_cf_query {
         if cfg.target_url.contains('?') {
             cfg.target_url.clone()
         } else {
@@ -1021,12 +1107,55 @@ async fn run_single_trial(
 
     // 3. Launch HTTPS worker(s) through LocalProxyServer
     let mut handles = Vec::with_capacity(effective_workers);
-    for _ in 0..effective_workers {
+    for worker_idx in 0..effective_workers {
         let stop = Arc::clone(&stop_flag);
+        let done_ctr = Arc::clone(&workers_done);
         let c = Arc::clone(&counters);
         let req_url = url.clone();
         let client = build_proxy_client(proxy_addr)?;
         handles.push(tokio::spawn(async move {
+            if is_upload {
+                let payload = vec![(0x41u8).wrapping_add(worker_idx as u8); expected_bytes as usize];
+                let req_builder = client
+                    .post(&req_url)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
+                    )
+                    .header("Accept", "*/*")
+                    .header("Referer", "https://speed.cloudflare.com/")
+                    .header("Origin", "https://speed.cloudflare.com")
+                    .header("Connection", "close")
+                    .header("X-Workload-Bytes", expected_bytes.to_string())
+                    .body(payload);
+                match req_builder.send().await {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        if status >= 200 && status < 300 {
+                            let _ = resp.bytes().await;
+                            c.app_tx_bytes.fetch_add(expected_bytes, Ordering::Relaxed);
+                            c.req_ok.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            if status == 429 {
+                                c.req_http_429.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                c.req_http_other.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let mut map = c.http_status_counts.lock().await;
+                            *map.entry(status).or_insert(0) += 1;
+                        }
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::Relaxed) {
+                            c.req_cancelled.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            c.req_conn_err.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                done_ctr.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             while !stop.load(Ordering::Relaxed) {
                 let seg_t0 = Instant::now();
                 let mut req_builder = client
@@ -1125,14 +1254,26 @@ async fn run_single_trial(
     let mut samples = Vec::with_capacity(cfg.duration_secs as usize);
     let mut wifi_max_inflight = 0usize;
     let mut eth_max_inflight = 0usize;
+    let mut prev_boost_paused = false;
+    let mut boost_pause_count = 0u64;
+    let mut boost_pause_events: Vec<String> = Vec::new();
     let mut aborted = false;
     let mut abort_reason: Option<String> = None;
 
     for sec in 0..cfg.duration_secs {
+        if is_upload && workers_done.load(Ordering::Acquire) >= effective_workers as u64 {
+            break;
+        }
         let target = trial_t0 + Duration::from_secs(sec + 1);
-        let now = Instant::now();
-        if target > now {
-            tokio::time::sleep(target - now).await;
+        loop {
+            let now = Instant::now();
+            if now >= target {
+                break;
+            }
+            if is_upload && workers_done.load(Ordering::Acquire) >= effective_workers as u64 {
+                break;
+            }
+            tokio::time::sleep((target - now).min(Duration::from_millis(100))).await;
         }
         let tick_now = Instant::now();
         let dt = tick_now.duration_since(prev_tick).as_secs_f64().max(0.001);
@@ -1194,6 +1335,15 @@ async fn run_single_trial(
             + counters.req_conn_err.load(Ordering::Relaxed)
             + counters.req_incomplete.load(Ordering::Relaxed);
         let req_cancelled = counters.req_cancelled.load(Ordering::Relaxed);
+        if tel.boost_paused && !prev_boost_paused {
+            boost_pause_count = boost_pause_count.saturating_add(1);
+            let reason = tel.boost_pause_reason.as_deref().unwrap_or("unspecified");
+            boost_pause_events.push(format!(
+                "round={round} sec={sec} reason={reason} app_mbps={app_mbps:.2} inflight={}",
+                w_inflight + e_inflight
+            ));
+        }
+        prev_boost_paused = tel.boost_paused;
 
         samples.push(SecondSample {
             round,
@@ -1216,6 +1366,7 @@ async fn run_single_trial(
             eth_inflight: e_inflight,
             floor_guard_forced_total: tel.floor_guard_forced_total,
             floor_guard_explore_total: tel.floor_guard_explore_total,
+            boost_paused: tel.boost_paused,
             req_ok,
             req_fail,
             req_cancelled,
@@ -1228,6 +1379,9 @@ async fn run_single_trial(
                 "failure rate {:.1}% exceeded 5% threshold at sec {sec} (ok={req_ok}, fail={req_fail})",
                 (req_fail as f64 * 100.0) / completed as f64
             ));
+            break;
+        }
+        if is_upload && workers_done.load(Ordering::Acquire) >= effective_workers as u64 {
             break;
         }
     }
@@ -1275,12 +1429,37 @@ async fn run_single_trial(
         .saturating_sub(base_eth_rx);
     let proxy_rx_bytes_total = proxy_w_bytes.saturating_add(proxy_e_bytes);
 
-    let app_rx_bytes_total = counters.app_rx_bytes.load(Ordering::Relaxed);
+    let proxy_wifi_tx_bytes = end_tel
+        .per_path_tx_bytes
+        .get(a_id)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(base_wifi_tx);
+    let proxy_eth_tx_bytes = end_tel
+        .per_path_tx_bytes
+        .get(b_id)
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(base_eth_tx);
 
-    let (end_os_w_in, _) = read_pair(&os_end, adapter_a);
-    let (end_os_e_in, _) = read_pair(&os_end, adapter_b);
+    let app_rx_bytes_total = counters.app_rx_bytes.load(Ordering::Relaxed);
+    let app_tx_bytes_total = counters.app_tx_bytes.load(Ordering::Relaxed);
+
+    let (end_os_w_in, end_os_w_out) = read_pair(&os_end, adapter_a);
+    let (end_os_e_in, end_os_e_out) = read_pair(&os_end, adapter_b);
     let os_wifi_rx_bytes = end_os_w_in.saturating_sub(start_os_w_in);
     let os_eth_rx_bytes = end_os_e_in.saturating_sub(start_os_e_in);
+    let os_wifi_tx_bytes = end_os_w_out.saturating_sub(start_os_w_out);
+    let os_eth_tx_bytes = end_os_e_out.saturating_sub(start_os_e_out);
+
+    let bg_w_tx_bytes = ((idle_bg_wifi_tx_mbps * 1_000_000.0 / 8.0) * drain_window_secs) as u64;
+    let bg_e_tx_bytes = ((idle_bg_eth_tx_mbps * 1_000_000.0 / 8.0) * drain_window_secs) as u64;
+    let os_net_w_tx_bytes = os_wifi_tx_bytes.saturating_sub(bg_w_tx_bytes);
+    let os_net_e_tx_bytes = os_eth_tx_bytes.saturating_sub(bg_e_tx_bytes);
+    let app_tx_mbps = (app_tx_bytes_total as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let os_wifi_tx_mbps = (os_net_w_tx_bytes as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let os_eth_tx_mbps = (os_net_e_tx_bytes as f64 * 8.0) / (active_window_secs * 1_000_000.0);
+    let os_net_total_tx_mbps = os_wifi_tx_mbps + os_eth_tx_mbps;
 
     // Subtract expected idle background bytes over the same drain_window_secs
     let bg_w_bytes = ((idle_bg_wifi_rx_mbps * 1_000_000.0 / 8.0) * drain_window_secs) as u64;
@@ -1463,6 +1642,17 @@ async fn run_single_trial(
         eth_max_inflight,
         floor_guard_forced_total: end_tel.floor_guard_forced_total,
         floor_guard_explore_total: end_tel.floor_guard_explore_total,
+        boost_pause_count,
+        boost_pause_events,
+        app_tx_bytes_total,
+        proxy_wifi_tx_bytes,
+        proxy_eth_tx_bytes,
+        os_wifi_tx_bytes,
+        os_eth_tx_bytes,
+        app_tx_mbps,
+        os_wifi_tx_mbps,
+        os_eth_tx_mbps,
+        os_net_total_tx_mbps,
         req_ok,
         req_http_429,
         req_http_other,
@@ -1483,13 +1673,13 @@ fn write_mode_csv(path: &PathBuf, rows: &[SecondSample]) -> Result<(), String> {
     let mut f = File::create(path).map_err(|e| format!("create {:?}: {e}", path))?;
     writeln!(
         f,
-        "round,sec,wifi_mbps,eth_mbps,total_mbps,app_mbps,os_wifi_mbps,os_eth_mbps,os_wifi_tx_mbps,os_eth_tx_mbps,abs_imbalance_mbps,os_abs_imbalance_mbps,wifi_ewma_mbps,eth_ewma_mbps,wifi_flows_total,eth_flows_total,wifi_inflight,eth_inflight,floor_guard_forced_total,floor_guard_explore_total,req_ok,req_fail,req_cancelled"
+        "round,sec,wifi_mbps,eth_mbps,total_mbps,app_mbps,os_wifi_mbps,os_eth_mbps,os_wifi_tx_mbps,os_eth_tx_mbps,abs_imbalance_mbps,os_abs_imbalance_mbps,wifi_ewma_mbps,eth_ewma_mbps,wifi_flows_total,eth_flows_total,wifi_inflight,eth_inflight,floor_guard_forced_total,floor_guard_explore_total,boost_paused,req_ok,req_fail,req_cancelled"
     )
     .map_err(|e| format!("write header: {e}"))?;
     for r in rows {
         writeln!(
             f,
-            "{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{}",
             r.round,
             r.sec,
             r.wifi_mbps,
@@ -1510,6 +1700,7 @@ fn write_mode_csv(path: &PathBuf, rows: &[SecondSample]) -> Result<(), String> {
             r.eth_inflight,
             r.floor_guard_forced_total,
             r.floor_guard_explore_total,
+            r.boost_paused,
             r.req_ok,
             r.req_fail,
             r.req_cancelled
@@ -1661,13 +1852,32 @@ async fn main() -> Result<(), String> {
             }
             (ExpectedUpstream::Independent, Some(true)) => {
                 proxy.stop();
-                return Err("ABORTED (--expect-upstream independent): both adapters reported the same public IP (shared upstream)".to_string());
+                return Err("BLOCKED: shared upstream (both adapters reported the same public IP)".to_string());
             }
             (_, None) => {
                 proxy.stop();
                 return Err("ABORTED (--expect-upstream): could not verify public IPs on both adapters before trials".to_string());
             }
         }
+    }
+
+    if cfg.preflight_only {
+        proxy.stop();
+        let preflight_name = tagged_filename("preflight", "json", cfg.output_tag.as_deref());
+        let preflight_path = cfg.output_dir.join(preflight_name);
+        let preflight_json = serde_json::json!({
+            "commit_hash": commit_hash,
+            "topology_label": topology_label,
+            "same_upstream": same_upstream,
+            "adapters": descriptors,
+        });
+        std::fs::write(
+            &preflight_path,
+            serde_json::to_string_pretty(&preflight_json).unwrap_or_default(),
+        )
+        .map_err(|e| format!("write preflight.json: {e}"))?;
+        println!("Pre-flight passed cleanly; saved {:?}", preflight_path);
+        return Ok(());
     }
 
     let mut all_trials = Vec::new();
@@ -1716,21 +1926,32 @@ async fn main() -> Result<(), String> {
                 .saturating_add(tr.os_eth_rx_bytes);
             total_app_rx_bytes_all_trials =
                 total_app_rx_bytes_all_trials.saturating_add(tr.app_rx_bytes_total);
-            total_adapter_b_os_rx_bytes =
-                total_adapter_b_os_rx_bytes.saturating_add(tr.os_eth_rx_bytes);
+            total_adapter_b_os_rx_bytes = total_adapter_b_os_rx_bytes
+                .saturating_add(tr.os_eth_rx_bytes)
+                .saturating_add(tr.os_eth_tx_bytes);
             let adapter_b_cum_mib = total_adapter_b_os_rx_bytes as f64 / (1024.0 * 1024.0);
 
             println!(
-                "  -> OS_NET={:.2} Mbps (w={:.2}, e={:.2}, bg={:.2}) | APP={:.2} Mbps | PROXY={:.2} Mbps (w={:.2}, e={:.2})",
+                "  -> OS_NET={:.2} Mbps (w={:.2}, e={:.2}, bg={:.2}) | OS_TX={:.2} Mbps (w={:.2}, e={:.2}) | APP={:.2} Mbps (TX={:.2}) | PROXY={:.2} Mbps (w={:.2}, e={:.2})",
                 tr.os_net_total_rx_mbps,
                 tr.os_wifi_rx_mbps,
                 tr.os_eth_rx_mbps,
                 tr.idle_bg_wifi_rx_mbps + tr.idle_bg_eth_rx_mbps,
+                tr.os_net_total_tx_mbps,
+                tr.os_wifi_tx_mbps,
+                tr.os_eth_tx_mbps,
                 tr.app_payload_mbps,
+                tr.app_tx_mbps,
                 tr.proxy_total_mbps,
                 tr.proxy_wifi_mbps,
                 tr.proxy_eth_mbps
             );
+            if tr.boost_pause_count > 0 {
+                println!(
+                    "  -> Never-Worse pauses: count={} | events={:?}",
+                    tr.boost_pause_count, tr.boost_pause_events
+                );
+            }
             println!(
                 "  -> Bytes: proxy={} B | app={} B | os_net={} B (raw_os_w={} B, raw_os_e={} B) | diffs: proxy_vs_os={:.2}%, app_vs_os={:.2}%, proxy_vs_app={:.2}%{}",
                 tr.proxy_rx_bytes_total,
@@ -1782,7 +2003,7 @@ async fn main() -> Result<(), String> {
     // so link drift across the session can be quantified (>15% marks dual results "unstable baseline").
     let mut bookend_a_steady: Option<f64> = None;
     let mut bookend_b_steady: Option<f64> = None;
-    if needs_dual && !adapter_b_cap_exceeded {
+    if needs_dual && !cfg.no_bookend && !adapter_b_cap_exceeded {
         for bm in [TrialMode::SingleA, TrialMode::SingleB] {
             if !cfg.modes.contains(&bm) {
                 continue;

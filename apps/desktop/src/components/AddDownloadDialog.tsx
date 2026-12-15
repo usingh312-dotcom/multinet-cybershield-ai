@@ -96,7 +96,7 @@ export function AddDownloadDialog({
       return;
     }
 
-    if (isVideoStreamingHost(trimmed)) {
+    if (!forceAllowHtml && isVideoStreamingHost(trimmed)) {
       setProbe(null);
       setAllowHtmlOverride(false);
       setErrorDetailsOpen(false);

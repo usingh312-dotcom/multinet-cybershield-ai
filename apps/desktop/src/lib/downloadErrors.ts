@@ -93,11 +93,14 @@ function extractCodeAndDetail(error: unknown): { code: string | null; rawDetail:
 export function mapDownloadDialogError(error: unknown, rawUrl: string): MappedDownloadError {
   const { code, rawDetail, searchText } = extractCodeAndDetail(error);
 
-  if (isVideoStreamingHost(rawUrl)) {
+  if (
+    isVideoStreamingHost(rawUrl) &&
+    (code === null || code === "unexpected_html" || searchText.includes("unsupported video host"))
+  ) {
     return {
       headline: "Video websites are not supported in this download manager.",
       details: rawDetail,
-      canDownloadAnyway: false,
+      canDownloadAnyway: true,
       category: "video_site",
     };
   }

@@ -465,7 +465,7 @@ describe("NM-08.X1b Add-download dialog fixes", () => {
 
     const ytMapped = mapDownloadDialogError(htmlErr, "https://www.youtube.com/watch?v=abc123");
     expect(ytMapped.headline).toBe("Video websites are not supported in this download manager.");
-    expect(ytMapped.canDownloadAnyway).toBe(false);
+    expect(ytMapped.canDownloadAnyway).toBe(true);
 
     const shortYt = mapDownloadDialogError(htmlErr, "https://youtu.be/abc123");
     expect(shortYt.headline).toBe("Video websites are not supported in this download manager.");
@@ -576,7 +576,7 @@ describe("NM-08.X1b Add-download dialog fixes", () => {
     expect(within(dialog).getByLabelText("Parallel parts per connection")).toBeInTheDocument();
     expect(within(dialog).getByLabelText("Expected SHA-256 checksum (optional)")).toBeInTheDocument();
 
-    // Video URL -> friendly message, no Download anyway button, Start still disabled
+    // Video URL -> friendly message + Download anyway override option; Start disabled until confirmed
     const urlInput = within(dialog).getByLabelText("Download URL (HTTPS / HTTP)");
     await user.type(urlInput, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
     await user.click(within(dialog).getByRole("button", { name: "Check link" }));
@@ -584,12 +584,18 @@ describe("NM-08.X1b Add-download dialog fixes", () => {
       await within(dialog).findByText("Video websites are not supported in this download manager."),
     ).toBeInTheDocument();
     expect(within(dialog).getAllByRole("alert")).toHaveLength(1);
-    expect(within(dialog).queryByRole("button", { name: "Download anyway" })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Download anyway" })).toBeInTheDocument();
     expect(startBtn).toBeDisabled();
 
-    // Editing URL clears the error immediately
+    // Clicking Download anyway on a video site probes with allowHtml: true and enables Start download
+    await user.click(within(dialog).getByRole("button", { name: "Download anyway" }));
+    expect(await within(dialog).findByText("Fast download: not supported (one connection)")).toBeInTheDocument();
+    expect(startBtn).toBeEnabled();
+
+    // Editing URL clears probe and error state immediately and disables Start again
     await user.clear(urlInput);
     expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(startBtn).toBeDisabled();
 
     // HTML rejection -> friendly message without command/MIME in Simple Mode + Download anyway + Details expander
     await user.type(urlInput, "https://cdn.example.com/web-landing");

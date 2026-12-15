@@ -199,12 +199,20 @@ export async function getSecurityEvents(): Promise<BackendSecurityEvent[]> {
 // `#[serde(rename_all = "camelCase")]`, so the wire format is camelCase.
 // ---------------------------------------------------------------------------
 
+export type MeteredSource = "os_flag" | "user_override" | "unknown";
+
 /** `diagnostics::InterfaceDto` */
 export type BackendInterface = {
   id: string;
   name: string;
   description: string;
   kind: string;
+  friendlyName?: string;
+  isMetered?: boolean;
+  meteredSource?: MeteredSource;
+  osMetered?: boolean | null;
+  userMeteredOverride?: boolean | null;
+  meteredDefault?: boolean;
   interfaceIndex: number;
   isUp: boolean;
   isPhysical: boolean;
@@ -216,6 +224,18 @@ export type BackendInterface = {
   gateways?: string[];
   ipv4Metric?: number | null;
   isDefaultRoute?: boolean;
+};
+
+export type SelectedLinks = {
+  primaryInterfaceId: string | null;
+  secondaryInterfaceId: string | null;
+};
+
+export type ConnectionIndependenceResult = {
+  status: "independent" | "shared" | "unavailable";
+  differentProviders: boolean | null;
+  message: string | null;
+  checkedCount: number;
 };
 
 /** `diagnostics::TrafficInterfaceDto` */
@@ -1228,5 +1248,37 @@ export async function openDownloadFile(downloadId: string): Promise<void> {
 
 export async function clearBoostPause(): Promise<void> {
   return invokeNative<void>("clear_boost_pause");
+}
+
+export async function setInterfaceMeteredOverride(
+  interfaceId: string,
+  isMetered: boolean | null,
+): Promise<BackendInterface[]> {
+  return invokeNative<BackendInterface[]>("set_interface_metered_override", {
+    interfaceId,
+    isMetered,
+  });
+}
+
+export async function getSelectedLinks(): Promise<SelectedLinks> {
+  return invokeNative<SelectedLinks>("get_selected_links");
+}
+
+export async function setSelectedLinks(
+  primaryInterfaceId: string | null,
+  secondaryInterfaceId: string | null,
+): Promise<SelectedLinks> {
+  return invokeNative<SelectedLinks>("set_selected_links", {
+    primaryInterfaceId,
+    secondaryInterfaceId,
+  });
+}
+
+export async function checkConnectionIndependence(
+  interfaceIds?: string[],
+): Promise<ConnectionIndependenceResult> {
+  return invokeNative<ConnectionIndependenceResult>("check_connection_independence", {
+    interfaceIds: interfaceIds ?? null,
+  });
 }
 

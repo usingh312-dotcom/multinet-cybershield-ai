@@ -3,12 +3,21 @@ import {
   getLocalProxyStatus,
   getReliabilitySettings,
   getWindowsAutostart,
+  listNetworkInterfaces,
   resetPhoneDataUsage,
+  setInterfaceMeteredOverride,
   setReliabilitySettings,
   setWindowsAutostart,
+  type BackendInterface,
   type LocalProxyTelemetry,
   type ReliabilitySettings,
 } from "../api";
+import { AddSecondConnectionModal } from "../components/AddSecondConnectionModal";
+import {
+  getConnectionFriendlyName,
+  isMeteredConnection,
+  isPhysicalAdapterCandidate,
+} from "../lib/connectionLabels";
 import { cn } from "../lib/cn";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
 import { useNativeRuntime, useSystemStore } from "../store/systemStore";
@@ -36,16 +45,20 @@ export default function SettingsPage() {
     phoneMonthlyLimitMib: 0,
   });
   const [telemetry, setTelemetry] = useState<LocalProxyTelemetry | null>(null);
+  const [interfaces, setInterfaces] = useState<BackendInterface[]>([]);
+  const [showAddConnectionModal, setShowAddConnectionModal] = useState(false);
+  const [meteredBusyId, setMeteredBusyId] = useState<string | null>(null);
   const [dailyLimitInput, setDailyLimitInput] = useState("0");
   const [monthlyLimitInput, setMonthlyLimitInput] = useState("0");
   const [reliabilityBusy, setReliabilityBusy] = useState(false);
 
   const loadAutostart = useCallback(async () => {
     if (!nativeRuntime) return;
-    const [autoRes, relRes, proxyRes] = await Promise.allSettled([
+    const [autoRes, relRes, proxyRes, ifRes] = await Promise.allSettled([
       getWindowsAutostart(),
       getReliabilitySettings(),
       getLocalProxyStatus(),
+      listNetworkInterfaces(),
     ]);
     if (autoRes.status === "fulfilled") {
       setAutostart(autoRes.value);
@@ -58,7 +71,29 @@ export default function SettingsPage() {
     if (proxyRes.status === "fulfilled" && proxyRes.value) {
       setTelemetry(proxyRes.value);
     }
+    if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
+      setInterfaces(ifRes.value);
+    }
   }, [nativeRuntime]);
+
+  const handleToggleLimitedData = async (iface: BackendInterface) => {
+    if (!nativeRuntime || meteredBusyId) return;
+    setMeteredBusyId(iface.id);
+    setSettingsError(null);
+    try {
+      const next = !isMeteredConnection(iface);
+      const updated = await setInterfaceMeteredOverride(iface.id, next);
+      if (Array.isArray(updated)) {
+        setInterfaces(updated);
+      }
+    } catch (err) {
+      setSettingsError(
+        err instanceof Error ? err.message : "Could not update limited-data setting."
+      );
+    } finally {
+      setMeteredBusyId(null);
+    }
+  };
 
   useEffect(() => {
     void loadAutostart();
@@ -304,6 +339,78 @@ export default function SettingsPage() {
         <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
+              <h2 className="text-lg font-bold text-slate-900">Connections &amp; limited data</h2>
+              <p className="mt-1 text-base text-slate-600">
+                Choose which connections count against your data limit and safe-site rules.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowAddConnectionModal(true)}
+              className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+            >
+              Add a second connection
+            </button>
+          </div>
+
+          {interfaces.filter(isPhysicalAdapterCandidate).length > 0 && (
+            <ul className="space-y-3">
+              {interfaces.filter(isPhysicalAdapterCandidate).map((iface) => {
+                const limited = isMeteredConnection(iface);
+                const label = getConnectionFriendlyName(iface);
+                return (
+                  <li
+                    key={iface.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900">
+                        <span>{label}</span>
+                        <span className="text-xs font-normal text-slate-500">({iface.name})</span>
+                        {typeof iface.osMetered === "boolean" && (
+                          <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                            {iface.osMetered ? "Windows: Metered" : "Windows: Unlimited"}
+                          </span>
+                        )}
+                        {iface.meteredSource === "user_override" && (
+                          <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-medium text-blue-800">
+                            Custom
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Count this connection as limited data
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={limited}
+                      aria-label={`Count this connection as limited data for ${label}`}
+                      disabled={!nativeRuntime || meteredBusyId === iface.id}
+                      onClick={() => void handleToggleLimitedData(iface)}
+                      className={cn(
+                        "relative h-7 w-12 shrink-0 rounded-full border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-55",
+                        limited ? "border-blue-600 bg-blue-600" : "border-slate-300 bg-slate-200",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all",
+                          limited ? "left-6" : "left-0.5",
+                        )}
+                      />
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
               <h2 className="text-lg font-bold text-slate-900">Phone data limit</h2>
               <p className="mt-1 text-base text-slate-600">
                 Warns at 80% and stops using phone data automatically at 100% (0 = no limit).
@@ -409,6 +516,14 @@ export default function SettingsPage() {
           </div>
         </div>
       </section>
+
+      <AddSecondConnectionModal
+        open={showAddConnectionModal}
+        onClose={() => setShowAddConnectionModal(false)}
+        nativeRuntime={nativeRuntime}
+        interfaces={interfaces}
+        onInterfacesUpdated={setInterfaces}
+      />
     </div>
   );
 }

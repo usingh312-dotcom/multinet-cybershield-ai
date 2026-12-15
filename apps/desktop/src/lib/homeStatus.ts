@@ -5,9 +5,15 @@ import type {
   BackendTrafficSnapshot,
   BackendWanPath,
   LocalProxyTelemetry,
+  MeteredSource,
   ReliabilitySettings,
+  SelectedLinks,
 } from "../api";
-import { hasUsableIpv4, isPhysicalAdapterCandidate, isPhoneUsbAdapter, isWifiAdapter } from "./connectionLabels";
+import {
+  getConnectionFriendlyName,
+  isMeteredConnection,
+  pickTwoBoostLinks,
+} from "./connectionLabels";
 
 export const BOOST_TRAFFIC_ACTIVE_WINDOW_MS = 30_000;
 export const MIN_LINK_ACTIVE_BPS = 50_000;
@@ -73,11 +79,15 @@ export type HomeBoostStatusInput = {
 
 export type HomeConnectionLinkView = {
   id: "wifi" | "phone-usb";
+  interfaceId: string | null;
   label: string;
   statusText: string;
   helperText: string | null;
   connected: boolean;
   isPhoneLink: boolean;
+  meteredSource: MeteredSource;
+  osMetered: boolean | null;
+  userMeteredOverride: boolean | null;
   liveBps: number | null;
   liveMbpsText: string | null;
   usageSharePct: number | null;
@@ -243,25 +253,18 @@ export function buildHomeConnectionLinks(
   interfaces: BackendInterface[],
   snapshot: BackendTrafficSnapshot | null,
   wanPaths: BackendWanPath[] = [],
+  selectedLinks?: SelectedLinks | null,
 ): HomeConnectionLinkView[] {
-  const candidates = interfaces.filter(isPhysicalAdapterCandidate);
-  const connected = candidates.filter((iface) => iface.isUp && hasUsableIpv4(iface));
+  const { primary, secondary } = pickTwoBoostLinks(interfaces, selectedLinks);
   const trafficInterfaces = snapshot?.interfaces ?? [];
 
-  const wifiAdapter = connected.find(isWifiAdapter);
-  const phoneUsbAdapter = connected.find((iface) => !isWifiAdapter(iface) && isPhoneUsbAdapter(iface));
-  const extraWiredAdapter = connected.find(
-    (iface) => !isWifiAdapter(iface) && !isPhoneUsbAdapter(iface),
-  );
-  const secondAdapter = phoneUsbAdapter ?? extraWiredAdapter;
+  const primaryConnected = Boolean(primary);
+  const secondaryConnected = Boolean(secondary);
 
-  const wifiConnected = Boolean(wifiAdapter);
-  const secondConnected = Boolean(secondAdapter);
-
-  const wifiBps = wifiConnected ? entryTotalBps(findTrafficForAdapter(wifiAdapter, trafficInterfaces)) : null;
-  const secondBps = secondConnected ? entryTotalBps(findTrafficForAdapter(secondAdapter, trafficInterfaces)) : null;
-  const wifiLatencyMs = wifiConnected ? probedLatencyMs(findWanPathForAdapter(wifiAdapter, wanPaths)) : null;
-  const secondLatencyMs = secondConnected ? probedLatencyMs(findWanPathForAdapter(secondAdapter, wanPaths)) : null;
+  const primaryBps = primaryConnected ? entryTotalBps(findTrafficForAdapter(primary, trafficInterfaces)) : null;
+  const secondaryBps = secondaryConnected ? entryTotalBps(findTrafficForAdapter(secondary, trafficInterfaces)) : null;
+  const primaryLatencyMs = primaryConnected ? probedLatencyMs(findWanPathForAdapter(primary, wanPaths)) : null;
+  const secondaryLatencyMs = secondaryConnected ? probedLatencyMs(findWanPathForAdapter(secondary, wanPaths)) : null;
 
   const snapshotPhysicalTotal =
     snapshot && (snapshot.physicalRxBps !== null || snapshot.physicalTxBps !== null)
@@ -269,7 +272,7 @@ export function buildHomeConnectionLinks(
       : 0;
   const denominatorBps = Math.max(
     snapshotPhysicalTotal,
-    (wifiBps ?? 0) + (secondBps ?? 0),
+    (primaryBps ?? 0) + (secondaryBps ?? 0),
   );
 
   const sharePctFor = (bps: number | null): number | null => {
@@ -278,36 +281,45 @@ export function buildHomeConnectionLinks(
     return Math.min(100, Math.round((bps / denominatorBps) * 100));
   };
 
+  const primaryLabel = primary ? getConnectionFriendlyName(primary) : "Wi-Fi";
+  const secondaryLabel = secondary ? getConnectionFriendlyName(secondary) : "Second network";
+
   return [
     {
       id: "wifi",
-      label: "Wi-Fi",
-      statusText: wifiConnected ? "Wi-Fi - connected" : "Wi-Fi - not connected",
+      interfaceId: primary?.id ?? null,
+      label: primaryLabel,
+      statusText: primaryConnected ? `${primaryLabel} - connected` : "Wi-Fi - not connected",
       helperText: null,
-      connected: wifiConnected,
-      isPhoneLink: false,
-      liveBps: wifiBps,
-      liveMbpsText: wifiBps !== null ? `${(wifiBps / 1_000_000).toFixed(1)} Mbps` : null,
-      usageSharePct: wifiConnected ? sharePctFor(wifiBps) : null,
-      latencyMs: wifiLatencyMs,
+      connected: primaryConnected,
+      isPhoneLink: primary ? isMeteredConnection(primary) : false,
+      meteredSource: primary?.meteredSource ?? "unknown",
+      osMetered: primary?.osMetered ?? null,
+      userMeteredOverride: primary?.userMeteredOverride ?? null,
+      liveBps: primaryBps,
+      liveMbpsText: primaryBps !== null ? `${(primaryBps / 1_000_000).toFixed(1)} Mbps` : null,
+      usageSharePct: primaryConnected ? sharePctFor(primaryBps) : null,
+      latencyMs: primaryLatencyMs,
     },
     {
       id: "phone-usb",
-      label: "Phone (USB)",
-      statusText: secondConnected
-        ? phoneUsbAdapter
-          ? "Phone (USB) - connected"
-          : "Second network - connected"
-        : "Phone (USB) - not connected",
-      helperText: secondConnected
+      interfaceId: secondary?.id ?? null,
+      label: secondaryLabel,
+      statusText: secondaryConnected
+        ? `${secondaryLabel} - connected`
+        : "Second network - not connected",
+      helperText: secondaryConnected
         ? null
-        : "Plug in your phone with a USB cable and turn on USB tethering.",
-      connected: secondConnected,
-      isPhoneLink: Boolean(phoneUsbAdapter),
-      liveBps: secondBps,
-      liveMbpsText: secondBps !== null ? `${(secondBps / 1_000_000).toFixed(1)} Mbps` : null,
-      usageSharePct: secondConnected ? sharePctFor(secondBps) : null,
-      latencyMs: secondLatencyMs,
+        : "Add a second connection (phone USB, hotspot, or second internet) to boost.",
+      connected: secondaryConnected,
+      isPhoneLink: secondary ? isMeteredConnection(secondary) : false,
+      meteredSource: secondary?.meteredSource ?? "unknown",
+      osMetered: secondary?.osMetered ?? null,
+      userMeteredOverride: secondary?.userMeteredOverride ?? null,
+      liveBps: secondaryBps,
+      liveMbpsText: secondaryBps !== null ? `${(secondaryBps / 1_000_000).toFixed(1)} Mbps` : null,
+      usageSharePct: secondaryConnected ? sharePctFor(secondaryBps) : null,
+      latencyMs: secondaryLatencyMs,
     },
   ];
 }

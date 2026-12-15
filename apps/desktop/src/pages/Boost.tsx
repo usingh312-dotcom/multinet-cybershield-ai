@@ -3,16 +3,27 @@ import {
   clearBoostPause,
   getLocalProxyStatus,
   getReliabilitySettings,
+  getSelectedLinks,
   getSystemProxyStatus,
   listNetworkInterfaces,
   runModeAComparisonTest,
+  setSelectedLinks,
   setSystemProxyEnabled,
+  type BackendInterface,
   type LocalProxyTelemetry,
   type ModeAComparisonReport,
   type ReliabilitySettings,
+  type SelectedLinks,
   type SystemProxyStatus,
   type UsageProfile,
 } from "../api";
+import { AddSecondConnectionModal } from "../components/AddSecondConnectionModal";
+import {
+  getConnectionFriendlyName,
+  hasUsableIpv4,
+  isMeteredConnection,
+  pickTwoBoostLinks,
+} from "../lib/connectionLabels";
 import { cn } from "../lib/cn";
 import { useDiagnosticsStore } from "../store/diagnosticsStore";
 import { useNativeRuntime } from "../store/systemStore";
@@ -69,16 +80,20 @@ export default function BoostPage() {
   const [pcError, setPcError] = useState<string | null>(null);
   const [boostTelemetry, setBoostTelemetry] = useState<LocalProxyTelemetry | null>(null);
   const [reliability, setReliability] = useState<ReliabilitySettings | null>(null);
+  const [interfaces, setInterfaces] = useState<BackendInterface[]>([]);
+  const [selectedLinks, setSelectedLinksState] = useState<SelectedLinks | null>(null);
+  const [showAddConnectionModal, setShowAddConnectionModal] = useState(false);
   const [hasPhoneLink, setHasPhoneLink] = useState(false);
   const [pendingLargePhoneConfirm, setPendingLargePhoneConfirm] = useState(false);
 
   const refreshPcStatus = useCallback(async () => {
     if (!nativeRuntime) return;
-    const [statusRes, boostRes, relRes, ifRes] = await Promise.allSettled([
+    const [statusRes, boostRes, relRes, ifRes, selRes] = await Promise.allSettled([
       getSystemProxyStatus(),
       getLocalProxyStatus(),
       getReliabilitySettings(),
       listNetworkInterfaces(),
+      getSelectedLinks(),
     ]);
     if (statusRes.status === "fulfilled") {
       setPcStatus(statusRes.value);
@@ -92,15 +107,14 @@ export default function BoostPage() {
       setReliability(relRes.value);
     }
     if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
-      const phoneUp = ifRes.value.some(
-        (iface) =>
-          iface.isUp &&
-          iface.isPhysical &&
-          (/rndis|usb|tether|cellular|wwan|mobile|ethernet 2/i.test(
-            `${iface.name} ${iface.description}`
-          ))
+      setInterfaces(ifRes.value);
+      const limitedUp = ifRes.value.some(
+        (iface) => iface.isUp && iface.isPhysical && hasUsableIpv4(iface) && isMeteredConnection(iface)
       );
-      setHasPhoneLink(phoneUp);
+      setHasPhoneLink(limitedUp);
+    }
+    if (selRes.status === "fulfilled" && selRes.value) {
+      setSelectedLinksState(selRes.value);
     }
   }, [nativeRuntime, syncUsageProfile]);
 
@@ -169,6 +183,17 @@ export default function BoostPage() {
 
   const appliedToPc = Boolean(pcStatus?.applied);
   const speedSummary = report ? renderSimpleSpeedSummary(report) : null;
+  const boostPair = pickTwoBoostLinks(interfaces, selectedLinks);
+
+  const handleBoostPairSelect = async (primaryId: string, secondaryId: string) => {
+    if (!nativeRuntime || !primaryId || !secondaryId || primaryId === secondaryId) return;
+    try {
+      const saved = await setSelectedLinks(primaryId, secondaryId);
+      setSelectedLinksState(saved);
+    } catch {
+      // Keep UI state clean on transient IPC error.
+    }
+  };
 
   return (
     <div className="mx-auto max-w-4xl space-y-4 p-5 md:p-6 text-base text-slate-800">
@@ -249,6 +274,76 @@ export default function BoostPage() {
           </button>
         </div>
 
+        {/* Active Boost pair + Add a second connection entry point */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm">
+          <div>
+            <span className="font-semibold text-slate-800">Active connections: </span>
+            <span className="text-slate-600">
+              {boostPair.primary && boostPair.secondary
+                ? `${getConnectionFriendlyName(boostPair.primary)} + ${getConnectionFriendlyName(boostPair.secondary)}`
+                : boostPair.primary
+                  ? `${getConnectionFriendlyName(boostPair.primary)} only`
+                  : "Waiting for connections"}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowAddConnectionModal(true)}
+            className="rounded-xl border border-blue-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+          >
+            Add a second connection
+          </button>
+        </div>
+
+        {boostPair.usable.length > 2 && boostPair.primary && boostPair.secondary && (
+          <div className="grid grid-cols-1 gap-3 rounded-2xl border border-slate-200 bg-white p-3.5 sm:grid-cols-2">
+            <label className="text-xs font-semibold text-slate-600">
+              Primary connection
+              <select
+                aria-label="Boost primary connection"
+                value={boostPair.primary.id}
+                onChange={(e) => {
+                  const nextP = e.target.value;
+                  const nextS =
+                    nextP === boostPair.secondary?.id
+                      ? boostPair.usable.find((u) => u.id !== nextP)?.id ?? ""
+                      : boostPair.secondary?.id ?? "";
+                  void handleBoostPairSelect(nextP, nextS);
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900"
+              >
+                {boostPair.usable.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {getConnectionFriendlyName(a)} ({a.name})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="text-xs font-semibold text-slate-600">
+              Second connection
+              <select
+                aria-label="Boost second connection"
+                value={boostPair.secondary.id}
+                onChange={(e) => {
+                  const nextS = e.target.value;
+                  const nextP =
+                    nextS === boostPair.primary?.id
+                      ? boostPair.usable.find((u) => u.id !== nextS)?.id ?? ""
+                      : boostPair.primary?.id ?? "";
+                  void handleBoostPairSelect(nextP, nextS);
+                }}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-900"
+              >
+                {boostPair.usable.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {getConnectionFriendlyName(a)} ({a.name})
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+
         <div className="rounded-2xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm text-slate-700">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>Some apps may not use Boost. Single-file downloads use one connection.</span>
@@ -267,6 +362,12 @@ export default function BoostPage() {
                 Web browsers and download managers open several connections at once, so they can use
                 both networks together. A single-file transfer with only one connection stays on a
                 single network so the file does not stall mid-way.
+              </p>
+              <p>
+                <strong>How to connect two networks:</strong>{" "}
+                (1) <strong>Phone USB:</strong> plug in your phone via USB, turn phone Wi-Fi OFF, and turn ON USB tethering.{" "}
+                (2) <strong>Phone hotspot:</strong> needs either a second Wi-Fi adapter or a wired LAN cable for main internet, because a single Wi-Fi card can only join one Wi-Fi network.{" "}
+                (3) <strong>Another internet connection:</strong> connect a second router/ISP by Ethernet or cellular modem.
               </p>
               <p>
                 <strong>Games note:</strong> Online games usually ignore this setting and keep using
@@ -441,6 +542,14 @@ export default function BoostPage() {
           </div>
         </section>
       </div>
+
+      <AddSecondConnectionModal
+        open={showAddConnectionModal}
+        onClose={() => setShowAddConnectionModal(false)}
+        nativeRuntime={nativeRuntime}
+        interfaces={interfaces}
+        onInterfacesUpdated={setInterfaces}
+      />
     </div>
   );
 }

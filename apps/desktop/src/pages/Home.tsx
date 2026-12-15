@@ -3,12 +3,14 @@ import {
   getDownloadSummary,
   getLocalProxyStatus,
   getReliabilitySettings,
+  getSelectedLinks,
   getSystemProxyStatus,
   getTrafficHistory,
   getTrafficSnapshot,
   listNetworkInterfaces,
   listWanPaths,
   setReliabilitySettings,
+  setSelectedLinks,
   startLocalProxy,
   stopLocalProxy,
   type BackendInterface,
@@ -18,8 +20,14 @@ import {
   type DownloadSummary,
   type LocalProxyTelemetry,
   type ReliabilitySettings,
+  type SelectedLinks,
   type SystemProxyStatus,
 } from "../api";
+import { AddSecondConnectionModal } from "../components/AddSecondConnectionModal";
+import {
+  getConnectionFriendlyName,
+  pickTwoBoostLinks,
+} from "../lib/connectionLabels";
 import {
   FEATURE_DOWNLOAD_MANAGER,
   buildHomeConnectionLinks,
@@ -111,6 +119,9 @@ export default function HomePage() {
 
   const [interfaces, setInterfaces] = useState<BackendInterface[]>([]);
   const [wanPaths, setWanPaths] = useState<BackendWanPath[]>([]);
+  const [selectedLinks, setSelectedLinksState] = useState<SelectedLinks | null>(null);
+  const [showAddConnectionModal, setShowAddConnectionModal] = useState(false);
+  const [selectingLinksBusy, setSelectingLinksBusy] = useState(false);
   const [proxyStatus, setProxyStatus] = useState<LocalProxyTelemetry | null>(null);
   const [snapshot, setSnapshot] = useState<BackendTrafficSnapshot | null>(null);
   const [backendHistory, setBackendHistory] = useState<BackendTrafficSample[]>([]);
@@ -137,7 +148,7 @@ export default function HomePage() {
     }
 
     const nowMs = Date.now();
-    const [ifRes, wanRes, proxyRes, snapRes, histRes, sysRes, relRes, dlRes] = await Promise.allSettled([
+    const [ifRes, wanRes, proxyRes, snapRes, histRes, sysRes, relRes, dlRes, selRes] = await Promise.allSettled([
       listNetworkInterfaces(),
       listWanPaths(),
       getLocalProxyStatus(),
@@ -146,6 +157,7 @@ export default function HomePage() {
       getSystemProxyStatus(),
       getReliabilitySettings(),
       getDownloadSummary(),
+      getSelectedLinks(),
     ]);
 
     if (ifRes.status === "fulfilled" && Array.isArray(ifRes.value)) {
@@ -209,6 +221,10 @@ export default function HomePage() {
       useDownloadsStore.setState({ summary: dlRes.value });
     }
 
+    if (selRes.status === "fulfilled" && selRes.value) {
+      setSelectedLinksState(selRes.value);
+    }
+
     setInitialLoading(false);
   }, [nativeRuntime, syncUsageProfile]);
 
@@ -221,11 +237,29 @@ export default function HomePage() {
     return () => window.clearInterval(id);
   }, [nativeRuntime, refreshHome]);
 
+  const linkPair = pickTwoBoostLinks(interfaces, selectedLinks);
   const linkViews = buildHomeConnectionLinks(
     interfaces,
     nativeRuntime ? snapshot : null,
     nativeRuntime ? wanPaths : [],
+    selectedLinks,
   );
+  const usableAdapters = linkPair.usable;
+
+  const handleSelectedPairChange = async (primaryId: string, secondaryId: string) => {
+    if (!nativeRuntime || selectingLinksBusy || !primaryId || !secondaryId || primaryId === secondaryId) {
+      return;
+    }
+    setSelectingLinksBusy(true);
+    try {
+      const saved = await setSelectedLinks(primaryId, secondaryId);
+      setSelectedLinksState(saved);
+    } catch {
+      // Ignore transient error silently; user can retry.
+    } finally {
+      setSelectingLinksBusy(false);
+    }
+  };
   const wifiLink = linkViews[0];
   const phoneLink = linkViews[1];
   const connectedLinksCount = linkViews.filter((l) => l.connected).length;
@@ -622,6 +656,11 @@ export default function HomePage() {
                           )}
                         />
                         <span className="truncate">{item.statusText}</span>
+                        {item.connected && item.isPhoneLink && (
+                          <span className="shrink-0 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                            Limited
+                          </span>
+                        )}
                       </span>
                       {item.liveMbpsText !== null && (
                         <span className="shrink-0 whitespace-nowrap text-sm font-semibold text-slate-700 tabular-nums">
@@ -650,13 +689,78 @@ export default function HomePage() {
                 ))}
               </ul>
             )}
+
+            {usableAdapters.length > 2 && linkPair.primary && linkPair.secondary && (
+              <div className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
+                <div className="text-xs font-semibold text-slate-700">
+                  Choose which 2 connections Boost uses
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="text-xs text-slate-600">
+                    Primary connection
+                    <select
+                      aria-label="Primary connection"
+                      value={linkPair.primary.id}
+                      disabled={selectingLinksBusy}
+                      onChange={(e) => {
+                        const nextP = e.target.value;
+                        const nextS =
+                          nextP === linkPair.secondary?.id
+                            ? usableAdapters.find((u) => u.id !== nextP)?.id ?? ""
+                            : linkPair.secondary?.id ?? "";
+                        void handleSelectedPairChange(nextP, nextS);
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900"
+                    >
+                      {usableAdapters.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getConnectionFriendlyName(a)} ({a.name})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="text-xs text-slate-600">
+                    Second connection
+                    <select
+                      aria-label="Second connection"
+                      value={linkPair.secondary.id}
+                      disabled={selectingLinksBusy}
+                      onChange={(e) => {
+                        const nextS = e.target.value;
+                        const nextP =
+                          nextS === linkPair.primary?.id
+                            ? usableAdapters.find((u) => u.id !== nextS)?.id ?? ""
+                            : linkPair.primary?.id ?? "";
+                        void handleSelectedPairChange(nextP, nextS);
+                      }}
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900"
+                    >
+                      {usableAdapters.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getConnectionFriendlyName(a)} ({a.name})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
 
-          <p className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-500">
-            {hasTwoLinks
-              ? "Both connections can share downloads when Boost is on."
-              : "Connect Wi-Fi and Phone (USB) together to combine speeds."}
-          </p>
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+            <span>
+              {hasTwoLinks
+                ? "Both connections can share downloads when Boost is on."
+                : "Connect two networks together to combine speeds."}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowAddConnectionModal(true)}
+              className="font-semibold text-blue-700 hover:underline"
+            >
+              Add a second connection
+            </button>
+          </div>
         </div>
 
         {/* Card 2: Speed now */}
@@ -930,6 +1034,14 @@ export default function HomePage() {
           </div>
         </div>
       </section>
+
+      <AddSecondConnectionModal
+        open={showAddConnectionModal}
+        onClose={() => setShowAddConnectionModal(false)}
+        nativeRuntime={nativeRuntime}
+        interfaces={interfaces}
+        onInterfacesUpdated={setInterfaces}
+      />
     </div>
   );
 }

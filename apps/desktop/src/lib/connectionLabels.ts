@@ -1,4 +1,12 @@
-import type { BackendInterface } from "../api";
+import type { BackendInterface, SelectedLinks } from "../api";
+
+export type AdapterCategoryKind =
+  | "wifi"
+  | "ethernet"
+  | "usb_tether"
+  | "mobile_broadband"
+  | "bluetooth_pan"
+  | "virtual";
 
 export type SimpleConnectionItem = {
   id: string;
@@ -14,24 +22,93 @@ export type SimpleConnectionSummary = {
   items: SimpleConnectionItem[];
 };
 
-export function isPhysicalAdapterCandidate(iface: BackendInterface): boolean {
+const HOTSPOT_HINTS = [
+  "hotspot",
+  "iphone",
+  "android",
+  "pixel",
+  "oneplus",
+  "galaxy",
+  "samsung",
+  "xiaomi",
+  "redmi",
+  "poco",
+  "realme",
+  "vivo",
+  "oppo",
+  "nothing phone",
+  "tether",
+];
+
+function containsToken(haystack: string, needle: string): boolean {
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i").test(haystack);
+}
+
+export function classifyAdapterKind(iface: BackendInterface): AdapterCategoryKind {
   const kind = (iface.kind || "").toLowerCase();
   const desc = (iface.description || "").toLowerCase();
   const name = (iface.name || "").toLowerCase();
-  if (!iface.isPhysical) return false;
-  if (kind === "loopback" || kind === "tunnel" || kind === "ppp" || kind === "virtual") {
-    return false;
-  }
-  return !(
+  const hay = `${desc} ${name}`;
+
+  if (
+    !iface.isPhysical ||
+    kind === "loopback" ||
+    kind === "tunnel" ||
+    kind === "ppp" ||
+    kind === "virtual" ||
     desc.includes("virtual") ||
     desc.includes("loopback") ||
     desc.includes("wi-fi direct") ||
     desc.includes("wintun") ||
     desc.includes("hyper-v") ||
-    desc.includes("bluetooth") ||
-    name.includes("loopback") ||
-    name.includes("bluetooth")
-  );
+    desc.includes("wireguard") ||
+    name.includes("loopback")
+  ) {
+    return "virtual";
+  }
+
+  if (
+    kind === "mobile_broadband" ||
+    ["wwan", "mobile broadband", "cellular", "mbim", "qmi"].some((k) => containsToken(hay, k))
+  ) {
+    return "mobile_broadband";
+  }
+
+  if (
+    kind === "bluetooth_pan" ||
+    hay.includes("bluetooth") ||
+    hay.includes("personal area network") ||
+    hay.includes("bthpan")
+  ) {
+    return "bluetooth_pan";
+  }
+
+  if (kind === "wifi" || name.includes("wi-fi") || name.includes("wlan") || desc.includes("wireless")) {
+    return "wifi";
+  }
+
+  if (
+    kind === "usb_tether" ||
+    desc.includes("rndis") ||
+    desc.includes("remote ndis") ||
+    desc.includes("usb ncm") ||
+    desc.includes("apple mobile device") ||
+    desc.includes("tether") ||
+    desc.includes("android") ||
+    desc.includes("iphone") ||
+    name.includes("usb") ||
+    name.includes("ethernet 2") ||
+    name.includes("ethernet 3")
+  ) {
+    return "usb_tether";
+  }
+
+  return "ethernet";
+}
+
+export function isPhysicalAdapterCandidate(iface: BackendInterface): boolean {
+  return classifyAdapterKind(iface) !== "virtual";
 }
 
 export function hasUsableIpv4(iface: BackendInterface): boolean {
@@ -41,63 +118,163 @@ export function hasUsableIpv4(iface: BackendInterface): boolean {
 }
 
 export function isWifiAdapter(iface: BackendInterface): boolean {
-  const kind = (iface.kind || "").toLowerCase();
-  const name = (iface.name || "").toLowerCase();
-  const desc = (iface.description || "").toLowerCase();
-  return kind === "wifi" || name.includes("wi-fi") || name.includes("wlan") || desc.includes("wireless");
+  return classifyAdapterKind(iface) === "wifi";
 }
 
 export function isPhoneUsbAdapter(iface: BackendInterface): boolean {
-  const name = (iface.name || "").toLowerCase();
-  const desc = (iface.description || "").toLowerCase();
-  return (
-    desc.includes("rndis") ||
-    desc.includes("usb") ||
-    desc.includes("tether") ||
-    desc.includes("android") ||
-    desc.includes("iphone") ||
-    name.includes("usb") ||
-    name.includes("ethernet 2")
+  return classifyAdapterKind(iface) === "usb_tether";
+}
+
+export function isMeteredConnection(iface: BackendInterface): boolean {
+  if (typeof iface.isMetered === "boolean") {
+    return iface.isMetered;
+  }
+  const cat = classifyAdapterKind(iface);
+  if (cat === "usb_tether" || cat === "mobile_broadband" || cat === "bluetooth_pan") {
+    return true;
+  }
+  return iface.osMetered === true;
+}
+
+export function getConnectionFriendlyName(iface: BackendInterface): string {
+  if (iface.friendlyName && iface.friendlyName.trim().length > 0) {
+    return iface.friendlyName.trim();
+  }
+  const cat = classifyAdapterKind(iface);
+  switch (cat) {
+    case "usb_tether":
+      return "Phone (USB)";
+    case "mobile_broadband":
+      return "Mobile data";
+    case "bluetooth_pan":
+      return "Bluetooth";
+    case "ethernet":
+      return "Ethernet";
+    case "virtual":
+      return "Virtual";
+    case "wifi": {
+      const hay = `${iface.name} ${iface.description}`.toLowerCase();
+      if (iface.osMetered === true || HOTSPOT_HINTS.some((kw) => containsToken(hay, kw))) {
+        return "Phone hotspot";
+      }
+      return "Wi-Fi";
+    }
+  }
+}
+
+export function pickTwoBoostLinks(
+  interfaces: BackendInterface[],
+  selectedLinks?: SelectedLinks | null,
+): {
+  usable: BackendInterface[];
+  primary: BackendInterface | undefined;
+  secondary: BackendInterface | undefined;
+  usingCustomSelection: boolean;
+} {
+  const usable = interfaces
+    .filter(isPhysicalAdapterCandidate)
+    .filter((iface) => iface.isUp && hasUsableIpv4(iface));
+
+  const reqPrimary = selectedLinks?.primaryInterfaceId ?? null;
+  const reqSecondary = selectedLinks?.secondaryInterfaceId ?? null;
+  if (reqPrimary && reqSecondary && reqPrimary !== reqSecondary) {
+    const p = usable.find((u) => u.id === reqPrimary);
+    const s = usable.find((u) => u.id === reqSecondary);
+    if (p && s) {
+      return { usable, primary: p, secondary: s, usingCustomSelection: true };
+    }
+  }
+
+  const wifiPrimary = usable.find((i) => classifyAdapterKind(i) === "wifi");
+  const primary =
+    wifiPrimary ??
+    usable.find((i) => classifyAdapterKind(i) === "ethernet") ??
+    usable.find((i) => i.isDefaultRoute) ??
+    usable[0];
+
+  const remaining = usable.filter((i) => !primary || i.id !== primary.id);
+  const secondary =
+    remaining.find((i) => isPhoneUsbAdapter(i)) ??
+    remaining.find((i) => isMeteredConnection(i)) ??
+    remaining[0];
+
+  return { usable, primary, secondary, usingCustomSelection: false };
+}
+
+export type HotspotWizardCapability = {
+  met: boolean;
+  wifiCount: number;
+  connectedEthernetLan: boolean;
+  requirementText: string;
+  reason: string;
+};
+
+export const HOTSPOT_REQUIREMENT_TEXT =
+  "Needs a second Wi-Fi adapter, or a laptop connected by LAN cable. A single Wi-Fi adapter can only join one Wi-Fi network.";
+
+export function evaluateHotspotWizardCapability(
+  interfaces: BackendInterface[],
+): HotspotWizardCapability {
+  const physical = interfaces.filter(isPhysicalAdapterCandidate);
+  const wifiCount = physical.filter((i) => classifyAdapterKind(i) === "wifi").length;
+  const connectedEthernetLan = physical.some(
+    (i) => classifyAdapterKind(i) === "ethernet" && i.isUp && hasUsableIpv4(i),
   );
+  const met = wifiCount >= 2 || connectedEthernetLan;
+  let reason: string;
+  if (wifiCount >= 2) {
+    reason = "Second Wi-Fi adapter detected and ready for a phone hotspot.";
+  } else if (connectedEthernetLan) {
+    reason = "Connected LAN cable detected; your Wi-Fi adapter is free to join a phone hotspot.";
+  } else {
+    const hasUnpluggedLan = physical.some((i) => classifyAdapterKind(i) === "ethernet");
+    reason = hasUnpluggedLan
+      ? "Available LAN cable is unplugged and no second Wi-Fi adapter was found."
+      : "Only 1 Wi-Fi adapter found and no wired LAN connection detected.";
+  }
+  return {
+    met,
+    wifiCount,
+    connectedEthernetLan,
+    requirementText: HOTSPOT_REQUIREMENT_TEXT,
+    reason,
+  };
 }
 
 /**
  * Summarizes OS network adapters into plain, jargon-free rows for Simple Mode.
  */
 export function summarizeSimpleConnections(interfaces: BackendInterface[]): SimpleConnectionSummary {
-  const candidates = interfaces.filter(isPhysicalAdapterCandidate);
-  const connected = candidates.filter((iface) => iface.isUp && hasUsableIpv4(iface));
+  const { usable, primary, secondary } = pickTwoBoostLinks(interfaces);
 
-  const wifiConnected = connected.some(isWifiAdapter);
-  const phoneUsbConnected = connected.some((iface) => !isWifiAdapter(iface) && isPhoneUsbAdapter(iface));
-  const extraWiredConnected = connected.filter(
-    (iface) => !isWifiAdapter(iface) && !isPhoneUsbAdapter(iface)
-  );
+  const primaryLabel = primary ? getConnectionFriendlyName(primary) : "Wi-Fi";
+  const secondaryLabel = secondary ? getConnectionFriendlyName(secondary) : "Second network";
+  const primaryConnected = Boolean(primary);
+  const secondaryConnected = Boolean(secondary);
 
   const items: SimpleConnectionItem[] = [
     {
-      id: "wifi",
-      label: "Wi-Fi",
-      connected: wifiConnected,
-      statusText: wifiConnected ? "Wi-Fi - connected" : "Wi-Fi - not connected",
+      id: "primary",
+      label: primaryLabel,
+      connected: primaryConnected,
+      statusText: primaryConnected
+        ? `${primaryLabel} - connected`
+        : `${primaryLabel} - not connected`,
     },
     {
-      id: "phone-usb",
-      label: "Phone (USB)",
-      connected: phoneUsbConnected || extraWiredConnected.length > 0,
-      statusText:
-        phoneUsbConnected || extraWiredConnected.length > 0
-          ? phoneUsbConnected
-            ? "Phone (USB) - connected"
-            : "Second network - connected"
-          : "Phone (USB) - not connected",
+      id: "secondary",
+      label: secondaryLabel,
+      connected: secondaryConnected,
+      statusText: secondaryConnected
+        ? `${secondaryLabel} - connected`
+        : "Second network - not connected",
     },
   ];
 
   return {
-    connectedCount: connected.length,
-    wifiConnected,
-    phoneUsbConnected: phoneUsbConnected || extraWiredConnected.length > 0,
+    connectedCount: usable.length,
+    wifiConnected: usable.some(isWifiAdapter),
+    phoneUsbConnected: usable.some(isMeteredConnection) || secondaryConnected,
     items,
   };
 }

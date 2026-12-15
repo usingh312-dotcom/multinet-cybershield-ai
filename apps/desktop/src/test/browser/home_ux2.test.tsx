@@ -546,9 +546,9 @@ describe("NM-08.UX2 Home screen honest status and layout", () => {
     await waitFor(() => {
       expect(screen.getByText("Phone data today")).toBeInTheDocument();
     });
-    expect(screen.getByText("Phone (USB) - not connected")).toBeInTheDocument();
+    expect(screen.getByText("Second network - not connected")).toBeInTheDocument();
     expect(
-      screen.getByText("Plug in your phone with a USB cable and turn on USB tethering."),
+      screen.getByText("Add a second connection (phone USB, hotspot, or second internet) to boost."),
     ).toBeInTheDocument();
     expect(screen.getByText("250 MB")).toBeInTheDocument();
     expect(screen.getByText("/ 500 MB")).toBeInTheDocument();

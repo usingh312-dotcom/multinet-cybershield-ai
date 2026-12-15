@@ -731,6 +731,8 @@ struct ProxyState {
     path_consecutive_failures: HashMap<String, u32>,
     path_consecutive_successes: HashMap<String, u32>,
     path_last_error: HashMap<String, String>,
+    /// Monotonic first-seen timestamp per path for newly-Up probe grace period.
+    path_first_seen: HashMap<String, Instant>,
     scheduler_round_robin_index: usize,
     /// Deterministic counter of consecutive dispatches while the Adaptive Floor Guard is active.
     /// Used to send 1 in `FLOOR_GUARD_EXPLORE_EVERY_N` flows to the non-best healthy path.
@@ -807,6 +809,7 @@ impl ProxyState {
             path_consecutive_failures: HashMap::new(),
             path_consecutive_successes: HashMap::new(),
             path_last_error: HashMap::new(),
+            path_first_seen: HashMap::new(),
             scheduler_round_robin_index: 0,
             floor_guard_forced_count: 0,
             floor_guard_forced_total: 0,
@@ -1225,6 +1228,7 @@ impl ProxyState {
         self.path_fair_state.remove(path_id);
         self.path_rtt_ms.remove(path_id);
         self.path_rtt_jitter_ms.remove(path_id);
+        self.path_first_seen.remove(path_id);
         self.host_sticky_path.retain(|_, (pid, _)| pid != path_id);
         if let Some(sampler) = self.path_window_samplers.get_mut(path_id) {
             sampler.shared_bytes.store(0, Ordering::Relaxed);
@@ -4354,10 +4358,61 @@ async fn relay_bidirectional_data_with_metrics(
     (final_tx, final_rx, remote_error.load(Ordering::Relaxed))
 }
 
+const HEALTH_PROBE_TARGETS: [&str; 2] = ["1.1.1.1:443", "8.8.8.8:443"];
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const NEW_PATH_PROBE_GRACE: Duration = Duration::from_secs(10);
+const NEW_PATH_PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+async fn probe_targets_any_success<F, Fut>(
+    targets: &[SocketAddr],
+    mut attempt_fn: F,
+) -> Result<f64, String>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<f64, String>>,
+{
+    let mut last_err = String::from("no probe targets configured");
+    for &target in targets {
+        match attempt_fn(target).await {
+            Ok(rtt_ms) => return Ok(rtt_ms),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+async fn probe_path_with_grace<F, Fut>(
+    targets: &[SocketAddr],
+    first_seen: Instant,
+    grace_duration: Duration,
+    retry_interval: Duration,
+    mut attempt_fn: F,
+) -> Result<f64, String>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<f64, String>>,
+{
+    loop {
+        match probe_targets_any_success(targets, &mut attempt_fn).await {
+            Ok(rtt_ms) => return Ok(rtt_ms),
+            Err(err) => {
+                let elapsed = first_seen.elapsed();
+                if elapsed >= grace_duration || retry_interval.is_zero() {
+                    return Err(err);
+                }
+                let remaining = grace_duration.saturating_sub(elapsed);
+                tokio::time::sleep(retry_interval.min(remaining)).await;
+            }
+        }
+    }
+}
+
 /// Active WAN Health Probing & Maintenance:
-/// Periodically evaluates physical adapter health via strict physical interface-pinned sockets.
-/// - Two consecutive failed probe cycles withdraw the path (available = false, state = Unhealthy).
-/// - Two consecutive successful probe cycles are strictly required before re-introducing the path (available = true, state = Healthy).
+/// Periodically evaluates physical adapter health via strict physical interface-pinned TCP 443 sockets.
+/// - Probes multiple external targets (`1.1.1.1:443`, `8.8.8.8:443`); any one success counts.
+/// - Newly-Up adapters receive a 10-second grace window with retries before being marked unavailable.
+/// - Two consecutive failed probe cycles withdraw an established path (available = false, state = Unhealthy).
+/// - Two consecutive successful probe cycles are strictly required before re-introducing an Unhealthy path (available = true, state = Healthy).
 /// - Never passively marks an adapter healthy just because its link is UP or DHCP assigned a gateway.
 async fn run_health_maintenance(
     registry: &Arc<Mutex<WanPathRegistry>>,
@@ -4402,113 +4457,143 @@ async fn run_health_maintenance(
         }
     }
 
-    for path in paths_to_probe {
-        // Skip non-eligible or paths marked Never
-        if !path.is_eligible || path.policy == crate::wan_registry::WanPolicy::Never {
-            continue;
-        }
+    let probe_targets: Vec<SocketAddr> = HEALTH_PROBE_TARGETS
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
 
-        // For loopback or offline test mock paths (interface_index == 0 or loopback)
-        if path.interface_index == 0 || path.local_ip.is_loopback() {
-            let mut s = state.lock().await;
-            s.path_consecutive_failures.insert(path.path_id.clone(), 0);
-            s.path_consecutive_successes.insert(path.path_id.clone(), 2);
-            let mut reg = registry.lock().await;
-            if let Some(p) = reg.find_by_interface_index_mut(path.interface_index) {
-                p.available = true;
-                p.state = crate::path_manager::PathHealth::Healthy;
+    let mut non_loopback_probes = Vec::new();
+    {
+        let mut s = state.lock().await;
+        for path in paths_to_probe {
+            if !path.is_eligible || path.policy == crate::wan_registry::WanPolicy::Never {
+                continue;
             }
-            continue;
-        }
-
-        // Active probe over strictly pinned socket to public resolvers
-        let probe_targets = [
-            "1.1.1.1:53".parse::<SocketAddr>().unwrap(),
-            "8.8.8.8:53".parse::<SocketAddr>().unwrap(),
-        ];
-
-        let mut probe_ok = false;
-        let mut probe_rtt_ms = 0.0;
-        let mut last_err = String::new();
-        let timeout = Duration::from_millis(1500);
-
-        for target in probe_targets {
-            match connect_pinned_tcp_socket(0, "HEALTH_PROBE", &path, target, timeout).await {
-                Ok(details) => {
-                    probe_ok = true;
-                    probe_rtt_ms = details.connect_latency_ms;
-                    drop(details.stream);
-                    break;
-                }
-                Err((err_msg, _, _)) => {
-                    last_err = err_msg;
-                }
-            }
-        }
-
-        if probe_ok {
-            let mut s = state.lock().await;
-            s.path_consecutive_failures.insert(path.path_id.clone(), 0);
-            let succ = {
-                let entry = s.path_consecutive_successes.entry(path.path_id.clone()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                *entry
-            };
-            drop(s);
-
-            let recovered_from_unhealthy = {
+            if path.interface_index == 0 || path.local_ip.is_loopback() {
+                s.path_consecutive_failures.insert(path.path_id.clone(), 0);
+                s.path_consecutive_successes.insert(path.path_id.clone(), 2);
                 let mut reg = registry.lock().await;
                 if let Some(p) = reg.find_by_interface_index_mut(path.interface_index) {
-                    // If the path was not marked Unhealthy, a successful probe confirms it as Healthy & available.
-                    // If it was marked Unhealthy (withdrawn), 2 consecutive successful cycles are required to recover.
-                    let was_unhealthy = p.state == crate::path_manager::PathHealth::Unhealthy;
-                    let recovered = was_unhealthy && succ >= 2;
-                    if !was_unhealthy || succ >= 2 {
-                        if was_unhealthy {
-                            info!("Path {} ({}) confirmed healthy via active probe (2 consecutive cycles) — RECOVERED", p.path_id, p.interface_name);
-                        }
-                        p.available = true;
-                        p.state = crate::path_manager::PathHealth::Healthy;
-                    } else {
-                        p.state = crate::path_manager::PathHealth::Connecting; // recovering
-                    }
-                    p.rtt_ms = probe_rtt_ms;
-                    p.last_health_check_ms = crate::wan_registry::current_time_ms();
-                    p.consecutive_failures = 0;
-                    p.last_error = None;
-                    recovered
-                } else {
-                    false
+                    p.available = true;
+                    p.state = crate::path_manager::PathHealth::Healthy;
                 }
-            };
-            if recovered_from_unhealthy {
-                state.lock().await.reset_path_throughput(&path.path_id);
+                continue;
             }
-        } else {
-            let mut s = state.lock().await;
-            s.path_consecutive_successes.insert(path.path_id.clone(), 0);
-            let fails = {
-                let entry = s.path_consecutive_failures.entry(path.path_id.clone()).or_insert(0);
-                *entry = entry.saturating_add(1);
-                *entry
-            };
-            s.path_last_error.insert(path.path_id.clone(), last_err.clone());
-            drop(s);
+            let first_seen = *s
+                .path_first_seen
+                .entry(path.path_id.clone())
+                .or_insert_with(Instant::now);
+            non_loopback_probes.push((path, first_seen));
+        }
+    }
 
-            let mut reg = registry.lock().await;
-            if let Some(p) = reg.find_by_interface_index_mut(path.interface_index) {
-                if fails >= 2 {
-                    if p.available {
-                        warn!("Path {} ({}) failed 2 consecutive active probe cycles ({last_err}) — WITHDRAWN", p.path_id, p.interface_name);
+    let mut join_set = tokio::task::JoinSet::new();
+    for (path, first_seen) in non_loopback_probes {
+        let targets = probe_targets.clone();
+        join_set.spawn(async move {
+            let outcome = probe_path_with_grace(
+                &targets,
+                first_seen,
+                NEW_PATH_PROBE_GRACE,
+                NEW_PATH_PROBE_RETRY_INTERVAL,
+                |target| {
+                    let p_clone = path.clone();
+                    async move {
+                        match connect_pinned_tcp_socket(
+                            0,
+                            "HEALTH_PROBE",
+                            &p_clone,
+                            target,
+                            HEALTH_PROBE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok(details) => {
+                                let rtt = details.connect_latency_ms;
+                                drop(details.stream);
+                                Ok(rtt)
+                            }
+                            Err((err_msg, _, _)) => Err(err_msg),
+                        }
                     }
-                    p.available = false;
-                    p.state = crate::path_manager::PathHealth::Unhealthy;
-                } else {
-                    p.state = crate::path_manager::PathHealth::Degraded;
+                },
+            )
+            .await;
+            (path, first_seen, outcome)
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        let Ok((path, first_seen, outcome)) = joined else {
+            continue;
+        };
+        match outcome {
+            Ok(probe_rtt_ms) => {
+                let mut s = state.lock().await;
+                s.path_consecutive_failures.insert(path.path_id.clone(), 0);
+                let succ = {
+                    let entry = s.path_consecutive_successes.entry(path.path_id.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                drop(s);
+
+                let recovered_from_unhealthy = {
+                    let mut reg = registry.lock().await;
+                    if let Some(p) = reg.find_by_interface_index_mut(path.interface_index) {
+                        // If the path was not marked Unhealthy, a successful probe confirms it as Healthy & available.
+                        // If it was marked Unhealthy (withdrawn), 2 consecutive successful cycles are required to recover.
+                        let was_unhealthy = p.state == crate::path_manager::PathHealth::Unhealthy;
+                        let recovered = was_unhealthy && succ >= 2;
+                        if !was_unhealthy || succ >= 2 {
+                            if was_unhealthy {
+                                info!("Path {} ({}) confirmed healthy via active probe (2 consecutive cycles) — RECOVERED", p.path_id, p.interface_name);
+                            }
+                            p.available = true;
+                            p.state = crate::path_manager::PathHealth::Healthy;
+                        } else {
+                            p.state = crate::path_manager::PathHealth::Connecting; // recovering
+                        }
+                        p.rtt_ms = probe_rtt_ms;
+                        p.last_health_check_ms = crate::wan_registry::current_time_ms();
+                        p.consecutive_failures = 0;
+                        p.last_error = None;
+                        recovered
+                    } else {
+                        false
+                    }
+                };
+                if recovered_from_unhealthy {
+                    state.lock().await.reset_path_throughput(&path.path_id);
                 }
-                p.last_health_check_ms = crate::wan_registry::current_time_ms();
-                p.consecutive_failures = fails;
-                p.last_error = Some(last_err.clone());
+            }
+            Err(last_err) => {
+                let mut s = state.lock().await;
+                s.path_consecutive_successes.insert(path.path_id.clone(), 0);
+                let fails = {
+                    let entry = s.path_consecutive_failures.entry(path.path_id.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    *entry
+                };
+                s.path_last_error.insert(path.path_id.clone(), last_err.clone());
+                drop(s);
+
+                let grace_expired = first_seen.elapsed() >= NEW_PATH_PROBE_GRACE;
+                let mut reg = registry.lock().await;
+                if let Some(p) = reg.find_by_interface_index_mut(path.interface_index) {
+                    if fails >= 2 || (!p.available && grace_expired) {
+                        if p.available {
+                            warn!("Path {} ({}) failed 2 consecutive active probe cycles ({last_err}) — WITHDRAWN", p.path_id, p.interface_name);
+                        }
+                        p.available = false;
+                        p.state = crate::path_manager::PathHealth::Unhealthy;
+                    } else {
+                        p.state = crate::path_manager::PathHealth::Degraded;
+                    }
+                    p.last_health_check_ms = crate::wan_registry::current_time_ms();
+                    p.consecutive_failures = fails;
+                    p.last_error = Some(last_err.clone());
+                }
             }
         }
     }
@@ -5983,5 +6068,90 @@ mod tests {
         );
         let (st_pick, _) = st.select_path_for_target(&paths, None, Some("stream.example.com"));
         assert_eq!(st_pick.path_id, "wan-wifi");
+    }
+
+    #[tokio::test]
+    async fn t1_health_probe_uses_tcp_443_and_any_target_success() {
+        assert!(
+            HEALTH_PROBE_TARGETS.iter().all(|t| t.ends_with(":443")),
+            "Health probes must use TCP port 443: {:?}",
+            HEALTH_PROBE_TARGETS
+        );
+        assert!(HEALTH_PROBE_TARGETS.len() >= 2);
+
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live_listener.local_addr().unwrap();
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let accept_task = tokio::spawn(async move {
+            let _ = live_listener.accept().await;
+        });
+
+        let rtt = probe_targets_any_success(&[dead_addr, live_addr], |target| async move {
+            let start = Instant::now();
+            match tokio::net::TcpStream::connect(target).await {
+                Ok(s) => {
+                    drop(s);
+                    Ok(start.elapsed().as_secs_f64() * 1000.0)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await
+        .expect("Any reachable probe target must succeed");
+        assert!(rtt >= 0.0);
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn t1_health_probe_grace_period_retries_newly_up_adapter_and_expires() {
+        let targets = vec!["127.0.0.1:443".parse().unwrap()];
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let a1 = std::sync::Arc::clone(&attempts);
+        let res_ok = probe_path_with_grace(
+            &targets,
+            Instant::now(),
+            Duration::from_millis(300),
+            Duration::from_millis(20),
+            move |_| {
+                let c = std::sync::Arc::clone(&a1);
+                async move {
+                    let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if n < 3 {
+                        Err("simulated tether bring-up timeout".to_string())
+                    } else {
+                        Ok(42.0)
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(res_ok, Ok(42.0));
+        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+
+        let fail_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let a2 = std::sync::Arc::clone(&fail_attempts);
+        let res_err = probe_path_with_grace(
+            &targets,
+            Instant::now(),
+            Duration::from_millis(120),
+            Duration::from_millis(25),
+            move |_| {
+                let c = std::sync::Arc::clone(&a2);
+                async move {
+                    c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("still unreachable".to_string())
+                }
+            },
+        )
+        .await;
+        assert!(res_err.is_err());
+        assert!(
+            fail_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "Grace window must retry before giving up"
+        );
     }
 }

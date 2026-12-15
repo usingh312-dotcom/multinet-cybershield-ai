@@ -6,11 +6,15 @@ import BoostPage from "../../pages/Boost";
 import SettingsPage from "../../pages/Settings";
 import {
   HOTSPOT_REQUIREMENT_TEXT,
+  TWO_WIFI_REQUIREMENT_TEXT,
+  analyzeTwoWifiPair,
   evaluateHotspotWizardCapability,
+  evaluateTwoWifiCapability,
   getConnectionFriendlyName,
   isMeteredConnection,
   pickTwoBoostLinks,
 } from "../../lib/connectionLabels";
+import { AddSecondConnectionModal } from "../../components/AddSecondConnectionModal";
 import type { BackendInterface } from "../../api";
 import { invokeMock } from "../setup/browser";
 import { useAppStore } from "../../store/appStore";
@@ -288,6 +292,128 @@ describe("NM-08.H1 Add a second connection, labels, hotspot gating, and override
     expect(overrideCalls).toEqual([{ id: "{lan}", val: true }]);
     await waitFor(() => {
       expect(toggleEth).toHaveAttribute("aria-checked", "true");
+    });
+  });
+
+  it("handles Card D (Two Wi-Fi networks) gating, SSID/gateway warnings, band tips, Windows policy hint, and honest combined speed check", async () => {
+    resetStores();
+    const wifi1 = makeIface({
+      id: "{wifi1}",
+      name: "Wi-Fi",
+      kind: "wifi",
+      wifiSsid: "HomeFiber",
+      wifiBand: "5 GHz",
+      wifiChannel: 40,
+      gateways: ["192.168.1.1"],
+    });
+    const wifi2SameSsid = makeIface({
+      id: "{wifi2}",
+      name: "Wi-Fi 2",
+      description: "TP-Link USB Wi-Fi Adapter",
+      kind: "wifi",
+      wifiSsid: "HomeFiber",
+      wifiBand: "5 GHz",
+      wifiChannel: 40,
+      gateways: ["192.168.1.1"],
+      interfaceIndex: 15,
+    });
+
+    // 1 Wi-Fi adapter => Card D disabled
+    const cap1 = evaluateTwoWifiCapability([wifi1]);
+    expect(cap1.met).toBe(false);
+    expect(cap1.requirementText).toBe(TWO_WIFI_REQUIREMENT_TEXT);
+
+    // 2 Wi-Fi adapters on same SSID, gateway, and channel => all warnings & tips emitted
+    const cap2 = evaluateTwoWifiCapability([wifi1, wifi2SameSsid]);
+    expect(cap2.met).toBe(true);
+    const pairWarn = analyzeTwoWifiPair(wifi1, wifi2SameSsid);
+    expect(pairWarn.sameSsidWarning).toContain("HomeFiber");
+    expect(pairWarn.sameGatewayWarning).toContain("192.168.1.1");
+    expect(pairWarn.bandTip).toContain("5 GHz");
+
+    const comparisonCalls: Array<unknown> = [];
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      switch (command) {
+        case "list_network_interfaces":
+          return [wifi1, wifi2SameSsid];
+        case "get_windows_wifi_policy_status":
+          return {
+            minimizeConnectionsEnabled: true,
+            policySource: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WcmSvc\\GroupPolicy",
+            hint: "Windows policy 'Minimize the number of simultaneous connections' is turned ON, which may drop one Wi-Fi when another connects.",
+          };
+        case "check_connection_independence":
+          return {
+            status: "shared",
+            differentProviders: false,
+            message: "These two connections share the same internet. Boost will not help.",
+            checkedCount: 2,
+          };
+        case "run_mode_a_comparison_test":
+          comparisonCalls.push(args);
+          return {
+            testedAtMs: Date.now(),
+            serverUrl: "https://speed.cloudflare.com",
+            workloadLabel: "quick",
+            requestCount: 12,
+            concurrency: 8,
+            bytesPerRequest: 262144,
+            adapters: [],
+            stages: [],
+            pinnedSimultaneousStage: null,
+            legacyCombinedStage: null,
+            fourRequestBefore: null,
+            fourRequestAfter: null,
+            fasterSingleLabel: "Wi-Fi",
+            fasterSingleMbps: 41.2,
+            estimatedSumMbps: 41.2,
+            pinnedSimultaneousMbps: null,
+            combinedMbps: 39.8,
+            legacyCombinedMbps: null,
+            beforeAfterDeltaMbps: null,
+            beforeAfterGainPct: null,
+            speedDeltaMbps: -1.4,
+            speedGainPct: -3.4,
+            isSlowerThanBestSingle: true,
+            egressIpAmbiguous: false,
+            egressIpWarning: null,
+            verdictLabel: "No gain",
+            verdictDetail: "Combined speed did not beat single link.",
+            dualRunPerAdapterTraffic: [],
+            totalPerAdapterTraffic: [],
+          };
+        default:
+          return null;
+      }
+    });
+
+    const user = userEvent.setup();
+    render(
+      <AddSecondConnectionModal
+        open={true}
+        onClose={() => {}}
+        nativeRuntime={true}
+        interfaces={[wifi1, wifi2SameSsid]}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByText("Two Wi-Fi networks")).toBeInTheDocument();
+    const useTwoBtn = within(dialog).getByRole("button", { name: "Use two Wi-Fi adapters" });
+    expect(useTwoBtn).toBeEnabled();
+    await user.click(useTwoBtn);
+
+    await waitFor(() => {
+      expect(within(dialog).getByText(/joined to "HomeFiber"/i)).toBeInTheDocument();
+      expect(within(dialog).getByText(/share the same router gateway \(192\.168\.1\.1\)/i)).toBeInTheDocument();
+      expect(within(dialog).getByText(/Minimize the number of simultaneous connections/i)).toBeInTheDocument();
+    });
+
+    const checkSpeedBtn = within(dialog).getByRole("button", { name: "Check combined speed" });
+    await user.click(checkSpeedBtn);
+    await waitFor(() => {
+      expect(comparisonCalls.length).toBe(1);
+      expect(within(dialog).getByText(/No gain this time: best single Wi-Fi 41\.2 Mbps vs combined 39\.8 Mbps/i)).toBeInTheDocument();
     });
   });
 });

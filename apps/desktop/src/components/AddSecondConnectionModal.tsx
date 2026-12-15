@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   checkConnectionIndependence,
+  getWindowsWifiPolicyStatus,
   listNetworkInterfaces,
+  runModeAComparisonTest,
   type BackendInterface,
   type ConnectionIndependenceResult,
+  type ModeAComparisonReport,
+  type WindowsWifiPolicyStatus,
 } from "../api";
 import { cn } from "../lib/cn";
 import {
+  analyzeTwoWifiPair,
   classifyAdapterKind,
   evaluateHotspotWizardCapability,
+  evaluateTwoWifiCapability,
   getConnectionFriendlyName,
   hasUsableIpv4,
   pickTwoBoostLinks,
@@ -30,7 +36,11 @@ export function AddSecondConnectionModal({
   onInterfacesUpdated,
 }: AddSecondConnectionModalProps) {
   const [liveInterfaces, setLiveInterfaces] = useState<BackendInterface[]>(interfaces);
-  const [selectedSetup, setSelectedSetup] = useState<"usb" | "hotspot" | "other">("usb");
+  const [selectedSetup, setSelectedSetup] = useState<"usb" | "hotspot" | "other" | "two_wifi">("usb");
+  const [wifiPolicy, setWifiPolicy] = useState<WindowsWifiPolicyStatus | null>(null);
+  const [twoWifiSpeedBusy, setTwoWifiSpeedBusy] = useState(false);
+  const [twoWifiSpeedResult, setTwoWifiSpeedResult] = useState<string | null>(null);
+  const [twoWifiSpeedError, setTwoWifiSpeedError] = useState<string | null>(null);
   const [independence, setIndependence] = useState<ConnectionIndependenceResult | null>(null);
   const [checkingIndependence, setCheckingIndependence] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
@@ -65,6 +75,11 @@ export function AddSecondConnectionModal({
   const usbConnected = usable.some((iface) => classifyAdapterKind(iface) === "usb_tether");
   const hasTwoReady = usable.length >= 2 && Boolean(primary && secondary);
   const hotspotCap = evaluateHotspotWizardCapability(liveInterfaces);
+  const twoWifiCap = evaluateTwoWifiCapability(liveInterfaces);
+  const twoWifiPair = analyzeTwoWifiPair(
+    twoWifiCap.connectedWifiAdapters[0],
+    twoWifiCap.connectedWifiAdapters[1],
+  );
 
   const runIndependenceCheck = useCallback(async () => {
     if (!nativeRuntime || !hasTwoReady || !primary || !secondary) return;
@@ -93,6 +108,11 @@ export function AddSecondConnectionModal({
     }
   }, [open, hasTwoReady, independence, checkingIndependence, runIndependenceCheck]);
 
+  useEffect(() => {
+    if (!open || !nativeRuntime) return;
+    getWindowsWifiPolicyStatus().then(setWifiPolicy).catch(() => {});
+  }, [open, nativeRuntime]);
+
   if (!open) return null;
 
   return (
@@ -120,8 +140,8 @@ export function AddSecondConnectionModal({
           </button>
         </div>
 
-        {/* 3 Connection Setup Cards */}
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        {/* 4 Connection Setup Cards */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           {/* Card A: Phone USB */}
           <div
             className={cn(
@@ -233,7 +253,159 @@ export function AddSecondConnectionModal({
               Use second connection
             </button>
           </div>
+
+          {/* Card D: Two Wi-Fi networks */}
+          <div
+            aria-disabled={!twoWifiCap.met}
+            className={cn(
+              "flex flex-col justify-between rounded-2xl border p-4 transition",
+              !twoWifiCap.met
+                ? "border-slate-200 bg-slate-100 text-slate-500"
+                : selectedSetup === "two_wifi"
+                  ? "border-blue-500 bg-blue-50/40 ring-1 ring-blue-500/30"
+                  : "border-slate-200 bg-white hover:border-slate-300",
+            )}
+          >
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-base font-bold">Two Wi-Fi networks</h3>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-full px-2.5 py-0.5 text-xs font-semibold",
+                    twoWifiCap.met
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-slate-200 text-slate-600",
+                  )}
+                >
+                  {twoWifiCap.met ? "Available" : "Unavailable"}
+                </span>
+              </div>
+              <p className="text-xs leading-relaxed">
+                {twoWifiCap.requirementText}
+              </p>
+              <p className={cn("text-xs font-medium", twoWifiCap.met ? "text-emerald-700" : "text-slate-600")}>
+                {twoWifiCap.reason}
+              </p>
+              {twoWifiCap.connectedWifiAdapters.length > 0 && (
+                <ul className="space-y-1 text-xs text-slate-700">
+                  {twoWifiCap.connectedWifiAdapters.slice(0, 2).map((w) => {
+                    const radio = [
+                      w.wifiBand,
+                      w.wifiChannel != null ? `ch ${w.wifiChannel}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <li key={w.id}>
+                        {w.name}
+                        {w.wifiSsid ? `: "${w.wifiSsid}"` : ""}
+                        {radio ? ` (${radio})` : ""}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={!twoWifiCap.met}
+              onClick={() => {
+                setSelectedSetup("two_wifi");
+                if (nativeRuntime) {
+                  getWindowsWifiPolicyStatus().then(setWifiPolicy).catch(() => {});
+                }
+              }}
+              className={cn(
+                "mt-4 w-full rounded-xl px-3 py-2 text-xs font-semibold transition",
+                twoWifiCap.met
+                  ? "border border-blue-200 bg-white text-blue-700 hover:bg-blue-50"
+                  : "cursor-not-allowed border border-slate-300 bg-slate-200 text-slate-500",
+              )}
+            >
+              {twoWifiCap.met ? "Use two Wi-Fi adapters" : "Needs 2 Wi-Fi adapters"}
+            </button>
+          </div>
         </div>
+
+        {(selectedSetup === "two_wifi" || twoWifiCap.connectedWifiAdapters.length >= 2) &&
+          twoWifiCap.met && (
+            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-xs text-slate-700">
+              <div className="text-sm font-semibold text-slate-900">Two Wi-Fi checks</div>
+              {twoWifiPair.sameSsidWarning && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 font-medium text-amber-900">
+                  {twoWifiPair.sameSsidWarning}
+                </div>
+              )}
+              {twoWifiPair.sameGatewayWarning && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 font-medium text-amber-900">
+                  {twoWifiPair.sameGatewayWarning}
+                </div>
+              )}
+              {twoWifiPair.bandTip && (
+                <p className="text-slate-600">{twoWifiPair.bandTip}</p>
+              )}
+              {wifiPolicy && (
+                <p
+                  className={cn(
+                    wifiPolicy.minimizeConnectionsEnabled === true
+                      ? "rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 font-medium text-amber-900"
+                      : "text-slate-600",
+                  )}
+                >
+                  {wifiPolicy.hint}
+                </p>
+              )}
+              {independence?.status === "shared" && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 font-medium text-amber-900">
+                  Both Wi-Fi connections appear to use the same public internet provider. Run a quick test below to see if there is any real gain.
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  disabled={!nativeRuntime || twoWifiSpeedBusy || twoWifiCap.connectedWifiAdapters.length < 2}
+                  onClick={async () => {
+                    setTwoWifiSpeedBusy(true);
+                    setTwoWifiSpeedError(null);
+                    setTwoWifiSpeedResult(null);
+                    try {
+                      const report: ModeAComparisonReport = await runModeAComparisonTest({
+                        repeats: 3,
+                      });
+                      const single = report.fasterSingleMbps ?? 0;
+                      const combined = report.combinedMbps ?? 0;
+                      if (
+                        report.isSlowerThanBestSingle ||
+                        combined <= single ||
+                        (report.speedGainPct ?? 0) <= 0
+                      ) {
+                        setTwoWifiSpeedResult(
+                          `No gain this time: best single Wi-Fi ${single.toFixed(1)} Mbps vs combined ${combined.toFixed(1)} Mbps.`,
+                        );
+                      } else {
+                        setTwoWifiSpeedResult(
+                          `Best single Wi-Fi ${single.toFixed(1)} Mbps vs combined ${combined.toFixed(1)} Mbps (+${(report.speedGainPct ?? 0).toFixed(0)}%).`,
+                        );
+                      }
+                    } catch (err) {
+                      setTwoWifiSpeedError(err instanceof Error ? err.message : String(err));
+                    } finally {
+                      setTwoWifiSpeedBusy(false);
+                    }
+                  }}
+                  className="rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {twoWifiSpeedBusy ? "Checking (3 short trials)…" : "Check combined speed"}
+                </button>
+                {twoWifiSpeedResult && (
+                  <span className="font-semibold text-slate-900">{twoWifiSpeedResult}</span>
+                )}
+                {twoWifiSpeedError && (
+                  <span className="text-rose-700">{twoWifiSpeedError}</span>
+                )}
+              </div>
+            </div>
+          )}
 
         {/* Connected summary & Independence Check */}
         <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-3">

@@ -241,6 +241,88 @@ export function evaluateHotspotWizardCapability(
   };
 }
 
+export const TWO_WIFI_REQUIREMENT_TEXT =
+  "Needs at least two physical Wi-Fi adapters (for example, your laptop's built-in Wi-Fi plus a USB Wi-Fi dongle).";
+
+export type TwoWifiCapability = {
+  met: boolean;
+  wifiAdapters: BackendInterface[];
+  connectedWifiAdapters: BackendInterface[];
+  requirementText: string;
+  reason: string;
+};
+
+export type TwoWifiAnalysis = {
+  sameSsidWarning: string | null;
+  sameGatewayWarning: string | null;
+  bandTip: string | null;
+};
+
+export function evaluateTwoWifiCapability(
+  interfaces: BackendInterface[],
+): TwoWifiCapability {
+  const physical = interfaces.filter(isPhysicalAdapterCandidate);
+  const wifiAdapters = physical.filter((i) => classifyAdapterKind(i) === "wifi");
+  const connectedWifiAdapters = wifiAdapters.filter((i) => i.isUp && hasUsableIpv4(i));
+  const met = wifiAdapters.length >= 2;
+  const reason = met
+    ? connectedWifiAdapters.length >= 2
+      ? `${connectedWifiAdapters.length} Wi-Fi connections are connected and ready.`
+      : `${wifiAdapters.length} physical Wi-Fi adapters found. Connect both to different Wi-Fi networks.`
+    : wifiAdapters.length === 1
+      ? "Only 1 physical Wi-Fi adapter detected. Connect a second USB Wi-Fi adapter to use two Wi-Fi networks."
+      : "No physical Wi-Fi adapters detected.";
+  return {
+    met,
+    wifiAdapters,
+    connectedWifiAdapters,
+    requirementText: TWO_WIFI_REQUIREMENT_TEXT,
+    reason,
+  };
+}
+
+export function analyzeTwoWifiPair(
+  a: BackendInterface | undefined,
+  b: BackendInterface | undefined,
+): TwoWifiAnalysis {
+  if (!a || !b) {
+    return { sameSsidWarning: null, sameGatewayWarning: null, bandTip: null };
+  }
+  const ssidA = a.wifiSsid?.trim() || null;
+  const ssidB = b.wifiSsid?.trim() || null;
+  const sameSsidWarning =
+    ssidA && ssidB && ssidA.toLowerCase() === ssidB.toLowerCase()
+      ? `Both Wi-Fi adapters are joined to "${ssidA}". Connect the second Wi-Fi adapter to a different router or phone hotspot.`
+      : null;
+
+  const gwsA = (a.gateways ?? []).filter((g) => g && !g.includes(":"));
+  const gwsB = (b.gateways ?? []).filter((g) => g && !g.includes(":"));
+  const sharedGw = gwsA.find((g) => gwsB.includes(g));
+  const sameGatewayWarning = sharedGw
+    ? `Both Wi-Fi connections share the same router gateway (${sharedGw}), so traffic may share one internet line.`
+    : null;
+
+  const bandA = a.wifiBand?.trim() || null;
+  const bandB = b.wifiBand?.trim() || null;
+  const chA = a.wifiChannel ?? null;
+  const chB = b.wifiChannel ?? null;
+  let bandTip: string | null = null;
+  if (bandA && bandB) {
+    if (bandA === bandB) {
+      const sameCh = chA !== null && chB !== null && chA === chB;
+      bandTip = sameCh
+        ? `Both adapters are on ${bandA} (channel ${chA}). Use 5 GHz on one and 2.4 GHz (or a non-overlapping channel) on the other to cut interference.`
+        : `Both adapters are on ${bandA}. Keeping one on 5 GHz and the other on 2.4 GHz (or well-separated channels) gives steadier speed.`;
+    } else {
+      bandTip = `Good radio separation: ${bandA} and ${bandB}.`;
+    }
+  } else if (bandA || bandB) {
+    bandTip = "Tip: if speed fluctuates with two Wi-Fi adapters, put one router on 5 GHz and the other on 2.4 GHz.";
+  }
+
+  return { sameSsidWarning, sameGatewayWarning, bandTip };
+}
+
 /**
  * Summarizes OS network adapters into plain, jargon-free rows for Simple Mode.
  */

@@ -140,6 +140,14 @@ pub struct ConnectionIndependenceDto {
     pub checked_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsWifiPolicyDto {
+    pub minimize_connections_enabled: Option<bool>,
+    pub policy_source: Option<String>,
+    pub hint: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InterfaceDto {
@@ -153,6 +161,9 @@ pub struct InterfaceDto {
     pub os_metered: Option<bool>,
     pub user_metered_override: Option<bool>,
     pub metered_default: bool,
+    pub wifi_ssid: Option<String>,
+    pub wifi_band: Option<String>,
+    pub wifi_channel: Option<u32>,
     pub interface_index: u32,
     pub is_up: bool,
     pub is_physical: bool,
@@ -705,6 +716,9 @@ fn build_interface_dtos(
                 os_metered: meta.os_metered,
                 user_metered_override: user_override,
                 metered_default: resolved.default_metered,
+                wifi_ssid: meta.wifi_ssid,
+                wifi_band: meta.wifi_band,
+                wifi_channel: meta.wifi_channel,
                 interface_index: interface.interface_index,
                 is_up: interface.is_up,
                 is_physical: interface.is_physical && !meta.category.is_excluded(),
@@ -2898,6 +2912,23 @@ pub async fn check_connection_independence(
             message: None,
             checked_count: 2,
         }),
+    }
+}
+
+/// Read-only inspection of Windows "Minimize the number of simultaneous connections" policy
+/// with a plain hint explaining why a second Wi-Fi or wired adapter might auto-disconnect.
+#[tauri::command]
+pub fn get_windows_wifi_policy_status() -> WindowsWifiPolicyDto {
+    let policy = interface_discovery::query_minimize_simultaneous_connections_policy();
+    let hint = match policy.enabled {
+        Some(true) => "Windows setting 'Minimize simultaneous connections' is ON, so Windows may automatically disconnect your second Wi-Fi or wireless connection. If this happens, ask an admin or allow simultaneous connections in Windows network settings.".to_string(),
+        Some(false) => "Windows allows simultaneous Wi-Fi/wired connections cleanly.".to_string(),
+        None => "If Windows disconnects your first Wi-Fi when you join a second Wi-Fi network, Windows simultaneous-connection management may be active on your PC or work profile.".to_string(),
+    };
+    WindowsWifiPolicyDto {
+        minimize_connections_enabled: policy.enabled,
+        policy_source: policy.source,
+        hint,
     }
 }
 

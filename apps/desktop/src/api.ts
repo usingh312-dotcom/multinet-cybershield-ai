@@ -213,6 +213,9 @@ export type BackendInterface = {
   osMetered?: boolean | null;
   userMeteredOverride?: boolean | null;
   meteredDefault?: boolean;
+  wifiSsid?: string | null;
+  wifiBand?: string | null;
+  wifiChannel?: number | null;
   interfaceIndex: number;
   isUp: boolean;
   isPhysical: boolean;
@@ -1244,6 +1247,16 @@ export async function openDownloadFolder(downloadId: string): Promise<void> {
 
 export async function openDownloadFile(downloadId: string): Promise<void> {
   return invokeNative<void>("open_download_file", { downloadId });
+}
+
+export type WindowsWifiPolicyStatus = {
+  minimizeConnectionsEnabled: boolean | null;
+  policySource: string | null;
+  hint: string;
+};
+
+export async function getWindowsWifiPolicyStatus(): Promise<WindowsWifiPolicyStatus> {
+  return invokeNative<WindowsWifiPolicyStatus>("get_windows_wifi_policy_status");
 }
 
 export async function clearBoostPause(): Promise<void> {

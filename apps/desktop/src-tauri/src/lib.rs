@@ -234,6 +234,7 @@ pub fn build_app<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builde
         diagnostics::get_selected_links,
         diagnostics::set_selected_links,
         diagnostics::check_connection_independence,
+        diagnostics::get_windows_wifi_policy_status,
         diagnostics::get_system_proxy_status,
         diagnostics::set_system_proxy_enabled,
         diagnostics::get_windows_autostart,

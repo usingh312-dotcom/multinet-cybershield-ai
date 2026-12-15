@@ -13,7 +13,9 @@ mod windows;
 #[cfg(windows)]
 pub use windows::{
     discover_interfaces_classified as discover_windows_classified,
-    get_default_route_interface_index, WindowsInterfaceDiscovery,
+    get_default_route_interface_index,
+    query_minimize_simultaneous_connections_policy as query_windows_minimize_policy,
+    WindowsInterfaceDiscovery,
 };
 
 #[cfg(not(windows))]
@@ -41,6 +43,37 @@ pub const NDIS_PHYSICAL_MEDIUM_NATIVE_802_11: i32 = 9;
 pub const NDIS_PHYSICAL_MEDIUM_BLUETOOTH: i32 = 10;
 pub const NDIS_PHYSICAL_MEDIUM_802_3: i32 = 14;
 
+/// Read-only state of Windows "Minimize the number of simultaneous connections to the Internet or a Windows Domain" policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MinimizeConnectionsPolicy {
+    pub enabled: Option<bool>,
+    pub value: Option<u32>,
+    pub source: Option<String>,
+}
+
+/// Derives approximate Wi-Fi radio frequency band from the 802.11 channel number reported by WLAN API.
+pub fn band_from_wifi_channel(channel: u32) -> Option<String> {
+    match channel {
+        1..=14 => Some("2.4 GHz".to_string()),
+        32..=177 => Some("5 GHz".to_string()),
+        178..=233 => Some("6 GHz".to_string()),
+        _ => None,
+    }
+}
+
+/// Read-only query of Windows `fMinimizeConnections` policy (`None` when unavailable or unset).
+pub fn query_minimize_simultaneous_connections_policy() -> MinimizeConnectionsPolicy {
+    #[cfg(windows)]
+    {
+        query_windows_minimize_policy()
+    }
+    #[cfg(not(windows))]
+    {
+        MinimizeConnectionsPolicy::default()
+    }
+}
+
 /// Additional OS-derived classification and cost metadata accompanying a `NetworkInterface`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +83,9 @@ pub struct AdapterMetadata {
     pub os_metered: Option<bool>,
     pub profile_name: Option<String>,
     pub ndis_physical_medium: Option<i32>,
+    pub wifi_ssid: Option<String>,
+    pub wifi_band: Option<String>,
+    pub wifi_channel: Option<u32>,
 }
 
 /// Effective limited-data status resolved from OS cost, adapter category default, and user override.
@@ -341,6 +377,9 @@ pub fn classify_network_interface(
         os_metered,
         profile_name,
         ndis_physical_medium,
+        wifi_ssid: None,
+        wifi_band: None,
+        wifi_channel: None,
     }
 }
 

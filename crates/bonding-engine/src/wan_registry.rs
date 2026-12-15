@@ -174,7 +174,20 @@ impl WanPathRegistry {
         os_metered: Option<bool>,
         metered_overrides: &HashMap<String, bool>,
     ) -> Option<WanPathId> {
-        if !iface.is_eligible_for_bonding() {
+        let meta = interface_discovery::classify_network_interface(iface, None, os_metered, None);
+        self.register_interface_with_metadata(iface, meta.category, os_metered, metered_overrides)
+    }
+
+    /// Registers a physical interface using its pre-classified `AdapterCategory` (preserving
+    /// NDIS physical medium hints), OS metered cost flag, and per-interface user overrides.
+    pub fn register_interface_with_metadata(
+        &mut self,
+        iface: &NetworkInterface,
+        category: network_core::AdapterCategory,
+        os_metered: Option<bool>,
+        metered_overrides: &HashMap<String, bool>,
+    ) -> Option<WanPathId> {
+        if !iface.is_eligible_for_bonding() || category.is_excluded() {
             return None;
         }
 
@@ -184,10 +197,9 @@ impl WanPathRegistry {
             .or_else(|| iface.first_address_of_family(false))?;
 
         let path_id = Self::make_path_id(iface, &local_ip);
-        let meta = interface_discovery::classify_network_interface(iface, None, os_metered, None);
         let user_override = metered_overrides.get(&iface.id).copied();
         let resolved_metered =
-            interface_discovery::resolve_metered_status(meta.category, os_metered, user_override)
+            interface_discovery::resolve_metered_status(category, os_metered, user_override)
                 .is_metered;
 
         // Prefer IPv4 gateway if available to avoid showing fe80:: link-local gateways

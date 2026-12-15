@@ -288,7 +288,7 @@ pub fn is_phone_tethered_path(path: &WanPathRecord) -> bool {
         "pixel",
         "samsung",
         "hotspot",
-        "ethernet 2",
+        "bluetooth",
     ] {
         if name_lower.contains(needle) || id_lower.contains(needle) {
             return true;
@@ -4617,8 +4617,9 @@ async fn run_health_maintenance(
             .collect();
         reg.prune_stale_interfaces(&ifaces);
         for (iface, meta) in &classified {
-            reg.register_interface_with_classification(
+            reg.register_interface_with_metadata(
                 iface,
+                meta.category,
                 meta.os_metered,
                 &overrides_snapshot,
             );
@@ -6506,5 +6507,207 @@ mod tests {
         assert!(chosen.contains(&"wan-eth".to_string()));
         assert!(chosen.contains(&"wan-usb".to_string()));
         assert!(!chosen.contains(&"wan-wifi-hot".to_string()));
+    }
+
+    #[tokio::test]
+    async fn h1b_metered_default_and_end_to_end_usbtether_budget_with_os_false() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Synthetic adapter matching this machine's real phone tether ("Ethernet 3", os_metered=Some(false))
+        // plus normal Wi-Fi (`os_metered=Some(false)` or `Some(true)`).
+        let usb_iface = network_core::NetworkInterface {
+            id: "{eth3-rndis-guid}".into(),
+            name: "Ethernet 3".into(),
+            description: "Remote NDIS Compatible Device".into(),
+            kind: network_core::InterfaceKind::Ethernet,
+            if_type: 6,
+            is_up: true,
+            operational_status: network_core::OperationalStatus::Up,
+            interface_index: 0, // Loopback-compatible in-process proxy test
+            ipv6_interface_index: 0,
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))],
+            gateways: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            mac_address: Some("1a:be:96:82:30:02".into()),
+            mtu: Some(1500),
+            transmit_link_speed_bps: Some(425_984_000),
+            receive_link_speed_bps: Some(425_984_000),
+            is_physical: true,
+            ipv4_metric: Some(25),
+            is_default_route: true,
+        };
+        let wifi_iface = network_core::NetworkInterface {
+            id: "{wifi-realtek-guid}".into(),
+            name: "Wi-Fi".into(),
+            description: "Realtek RTL8822CE 802.11ac PCIe Adapter".into(),
+            kind: network_core::InterfaceKind::Wifi,
+            if_type: 71,
+            is_up: true,
+            operational_status: network_core::OperationalStatus::Up,
+            interface_index: 0,
+            ipv6_interface_index: 0,
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            gateways: vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))],
+            mac_address: Some("90:0f:0c:78:7d:9d".into()),
+            mtu: Some(1500),
+            transmit_link_speed_bps: Some(520_000_000),
+            receive_link_speed_bps: Some(520_000_000),
+            is_physical: true,
+            ipv4_metric: Some(50),
+            is_default_route: false,
+        };
+
+        // 1. UsbTether + os_metered=Some(false) + no override -> limited = true.
+        let usb_meta = interface_discovery::classify_network_interface(
+            &usb_iface,
+            Some(interface_discovery::NDIS_PHYSICAL_MEDIUM_802_3),
+            Some(false),
+            Some("Ethernet 3".into()),
+        );
+        assert_eq!(usb_meta.category, network_core::AdapterCategory::UsbTether);
+        let usb_res = interface_discovery::resolve_metered_status(usb_meta.category, Some(false), None);
+        assert!(usb_res.is_metered, "UsbTether + os_metered=Some(false) must still default to limited=true");
+
+        // 2. User override OFF -> limited = false.
+        let usb_off = interface_discovery::resolve_metered_status(usb_meta.category, Some(false), Some(false));
+        assert!(!usb_off.is_metered, "user override OFF must beat category default");
+
+        // 3. Normal Wi-Fi + os_metered=Some(true) -> limited = true.
+        let wifi_meta = interface_discovery::classify_network_interface(
+            &wifi_iface,
+            Some(interface_discovery::NDIS_PHYSICAL_MEDIUM_NATIVE_802_11),
+            Some(true),
+            Some("Phone Hotspot".into()),
+        );
+        let wifi_hotspot_res = interface_discovery::resolve_metered_status(wifi_meta.category, Some(true), None);
+        assert!(wifi_hotspot_res.is_metered, "Wi-Fi + os_metered=Some(true) must default to limited=true");
+
+        // 4. Register in WanPathRegistry with os_metered=Some(false) and verify ProxyState + live proxy cutoff.
+        let mut reg = WanPathRegistry::new();
+        let no_overrides = HashMap::new();
+        let usb_pid = reg
+            .register_interface_with_metadata(&usb_iface, usb_meta.category, Some(false), &no_overrides)
+            .expect("usb registered");
+        assert!(reg.get_path(&usb_pid).unwrap().is_metered, "WanPathRecord.is_metered must be true for Ethernet 3 even with os_metered=false");
+
+        // H1b Item 1 requirement checks:
+        // - UsbTether + os_metered=Some(false) + no override => limited = true
+        // - UsbTether + user_override=Some(false) => limited = false
+        // - Normal Wi-Fi + os_metered=Some(true) => limited = true
+        let mut override_off = std::collections::HashMap::new();
+        override_off.insert(usb_iface.id.clone(), false);
+        let mut reg_audit = WanPathRegistry::new();
+        let pid_off = reg_audit
+            .register_interface_with_metadata(&usb_iface, network_core::AdapterCategory::UsbTether, Some(false), &override_off)
+            .expect("usb override off registered");
+        assert!(!reg_audit.get_path(&pid_off).unwrap().is_metered, "user_override=false must override UsbTether default");
+        let pid_wifi_metered = reg_audit
+            .register_interface_with_metadata(&wifi_iface, network_core::AdapterCategory::Wifi, Some(true), &no_overrides)
+            .expect("metered wifi registered");
+        assert!(reg_audit.get_path(&pid_wifi_metered).unwrap().is_metered, "Wi-Fi with os_metered=Some(true) must be limited");
+
+        let _ = reg.record_probe_success(&usb_pid, 10.0, 1_000);
+        let _ = reg.record_probe_success(&usb_pid, 10.0, 1_000);
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut req = [0u8; 256];
+                    let _ = sock.read(&mut req).await;
+                    let chunk = vec![b'X'; 300_000];
+                    let _ = sock.write_all(&chunk).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let server = LocalProxyServer::new(
+            LocalProxyConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                auto_discovery: false,
+                ..Default::default()
+            },
+            Arc::new(Mutex::new(reg)),
+        );
+        server
+            .set_reliability_settings(ReliabilitySettings {
+                phone_daily_limit_mib: 1, // 1 MiB cutoff
+                affinity_mode: AffinityMode::Off,
+                ..Default::default()
+            })
+            .await;
+        server.start().await.expect("start proxy");
+        let proxy_addr = server.bound_addr().await;
+
+        // Check ProxyState::is_path_limited_data & override flip directly.
+        {
+            let r = server.registry.lock().await;
+            let usb_rec = r.get_path(&usb_pid).unwrap().clone();
+            let s = server.state.lock().await;
+            assert!(s.is_path_limited_data(&usb_rec));
+        }
+
+        // Seed 600 KiB (~57%) on Ethernet 3, then pull 300 KiB + 300 KiB through live HTTP CONNECT proxy
+        // pinned explicitly to usb_pid (`127.0.0.2`), proving live byte accounting crosses 80% then 100%!
+        server.seed_phone_data_usage(600 * 1024, 600 * 1024).await;
+        for step in 0..2 {
+            let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\nX-Interface-Id: {usb_pid}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut hdr = vec![0u8; 256];
+            let n = client.read(&mut hdr).await.unwrap();
+            assert!(String::from_utf8_lossy(&hdr[..n]).contains("200"));
+            client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+            let mut body = Vec::new();
+            let _ = client.read_to_end(&mut body).await;
+            assert_eq!(body.len(), 300_000);
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            if step == 0 {
+                // ~893 KiB / 1024 KiB => >= 80% warning
+                let t80 = server.snapshot_telemetry().await;
+                assert!(t80.phone_warn_80, "must trigger >=80% warn (used={})", t80.phone_daily_used_bytes);
+                assert!(!t80.phone_blocked_100);
+            }
+        }
+
+        let t100 = server.snapshot_telemetry().await;
+        assert!(t100.phone_blocked_100, "UsbTether with os_metered=Some(false) must trigger 100% phone cutoff (used={})", t100.phone_daily_used_bytes);
+
+        // Now bring Wi-Fi online; next auto-scheduled flow MUST avoid Ethernet 3 (even though it's still Healthy) and land on Wi-Fi!
+        let wifi_pid = {
+            let mut r = server.registry.lock().await;
+            let pid = r
+                .register_interface_with_metadata(&wifi_iface, network_core::AdapterCategory::Wifi, Some(false), &no_overrides)
+                .expect("wifi registered");
+            assert!(!r.get_path(&pid).unwrap().is_metered);
+            let _ = r.record_probe_success(&pid, 10.0, 1_000);
+            let _ = r.record_probe_success(&pid, 10.0, 1_000);
+            pid
+        };
+        let usb_flows_before = t100.per_path_total_flows.get(&usb_pid).copied().unwrap_or(0);
+        let wifi_flows_before = t100.per_path_total_flows.get(&wifi_pid).copied().unwrap_or(0);
+        let mut next_client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let req2 = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+        next_client.write_all(req2.as_bytes()).await.unwrap();
+        let mut hdr2 = vec![0u8; 256];
+        let _ = next_client.read(&mut hdr2).await.unwrap();
+        next_client.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut body2 = Vec::new();
+        let _ = next_client.read_to_end(&mut body2).await;
+        assert_eq!(body2.len(), 300_000);
+        drop(next_client);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let t_after = server.snapshot_telemetry().await;
+        assert_eq!(t_after.per_path_total_flows.get(&usb_pid).copied().unwrap_or(0), usb_flows_before, "stopped UsbTether path must receive 0 new auto flows after 100%");
+        assert_eq!(t_after.per_path_total_flows.get(&wifi_pid).copied().unwrap_or(0), wifi_flows_before + 1, "post-cutoff traffic must route cleanly to Wi-Fi");
+
+        server.stop();
+        echo_task.abort();
     }
 }

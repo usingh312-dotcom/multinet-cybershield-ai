@@ -634,12 +634,35 @@ struct PathThroughputState {
     ewma_bps: Option<f64>,
     peak_single_bps: f64,
     peak_updated_at: Option<Instant>,
+    /// EWMA and decayed peak skipping sample #1 (cold TCP socket-buffer burst) so Never-Worse
+    /// guard baselines reflect steady transfer capacity rather than sec-0 buffer flushes.
+    steady_ewma_bps: Option<f64>,
+    steady_peak_bps: f64,
+    steady_peak_updated_at: Option<Instant>,
     sample_count: u64,
     last_sample_at: Option<Instant>,
     cold_start_dispatched: u64,
 }
 
 impl PathThroughputState {
+    fn decay_peak_value(
+        prev_peak: f64,
+        updated_at: Option<Instant>,
+        target_bps: f64,
+        half_life_secs: f64,
+        now: Instant,
+    ) -> f64 {
+        let decayed = match updated_at {
+            Some(prev_ts) => {
+                let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
+                let decay = 0.5_f64.powf(dt / half_life_secs.max(1.0));
+                prev_peak * decay + target_bps * (1.0 - decay)
+            }
+            None => target_bps,
+        };
+        decayed.max(target_bps)
+    }
+
     /// Computes `peak_single_bps` exponentially decayed toward `target_bps` using `half_life_secs`,
     /// returning `decayed.max(target_bps)`.
     fn decayed_peak_toward_with_half_life(&self, target_bps: f64, half_life_secs: f64) -> f64 {
@@ -652,15 +675,28 @@ impl PathThroughputState {
         half_life_secs: f64,
         now: Instant,
     ) -> f64 {
-        let decayed = match self.peak_updated_at {
-            Some(prev_ts) => {
-                let dt = now.saturating_duration_since(prev_ts).as_secs_f64();
-                let decay = 0.5_f64.powf(dt / half_life_secs.max(1.0));
-                self.peak_single_bps * decay + target_bps * (1.0 - decay)
-            }
-            None => target_bps,
-        };
-        decayed.max(target_bps)
+        Self::decay_peak_value(
+            self.peak_single_bps,
+            self.peak_updated_at,
+            target_bps,
+            half_life_secs,
+            now,
+        )
+    }
+
+    fn decayed_steady_peak_toward_with_half_life_at(
+        &self,
+        target_bps: f64,
+        half_life_secs: f64,
+        now: Instant,
+    ) -> f64 {
+        Self::decay_peak_value(
+            self.steady_peak_bps,
+            self.steady_peak_updated_at,
+            target_bps,
+            half_life_secs,
+            now,
+        )
     }
 
     /// Updates `peak_single_bps` and `peak_updated_at` using `half_life_secs`.
@@ -672,6 +708,17 @@ impl PathThroughputState {
     ) {
         self.peak_single_bps = self.decayed_peak_toward_with_half_life_at(new_ewma, half_life_secs, now);
         self.peak_updated_at = Some(now);
+    }
+
+    fn update_decayed_steady_peak_with_half_life(
+        &mut self,
+        new_steady_ewma: f64,
+        now: Instant,
+        half_life_secs: f64,
+    ) {
+        self.steady_peak_bps =
+            self.decayed_steady_peak_toward_with_half_life_at(new_steady_ewma, half_life_secs, now);
+        self.steady_peak_updated_at = Some(now);
     }
 }
 
@@ -769,6 +816,8 @@ struct ProxyState {
     boost_pause_reason: Option<String>,
     boost_pause_events_total: u64,
     boost_pause_log: VecDeque<String>,
+    /// Incremented on `reset_scheduler_state_for_benchmark()` so stale pre-reset flows cannot leak into new trials.
+    reset_generation: u64,
     phone_daily_used_bytes: u64,
     phone_monthly_used_bytes: u64,
     bypass_routed_flows: u64,
@@ -834,6 +883,7 @@ impl ProxyState {
             boost_pause_reason: None,
             boost_pause_events_total: 0,
             boost_pause_log: VecDeque::new(),
+            reset_generation: 0,
             phone_daily_used_bytes: 0,
             phone_monthly_used_bytes: 0,
             bypass_routed_flows: 0,
@@ -909,6 +959,13 @@ impl ProxyState {
             self.boost_pause_log.pop_front();
         }
         self.boost_pause_log.push_back(entry);
+    }
+
+    fn record_flow_outcome_for_gen(&mut self, flow_gen: u64, ok: bool) {
+        if flow_gen != self.reset_generation {
+            return;
+        }
+        self.record_flow_outcome(ok);
     }
 
     fn record_flow_outcome(&mut self, ok: bool) {
@@ -993,17 +1050,20 @@ impl ProxyState {
         for (b, secs) in distinct_paths.values() {
             combined_window_bps += (*b as f64 * 8.0) / (*secs).max(0.05);
         }
-        let peak_half_life = self.usage_profile.peak_decay_half_life_secs();
         let min_samples = self.usage_profile.floor_guard_min_samples();
+        let peak_half_life = self.usage_profile.peak_decay_half_life_secs();
         let mut best_single_bps = 0.0_f64;
-        let mut any_qualified_peak = false;
+        let mut any_qualified_ewma = false;
         for pid in distinct_paths.keys() {
             if let Some(tp) = self.path_throughput.get(*pid) {
                 if tp.sample_count >= min_samples {
-                    if let Some(ewma) = tp.ewma_bps {
-                        any_qualified_peak = true;
-                        let peak =
-                            tp.decayed_peak_toward_with_half_life_at(ewma, peak_half_life, now);
+                    if let Some(steady_ewma) = tp.steady_ewma_bps {
+                        any_qualified_ewma = true;
+                        let peak = tp.decayed_steady_peak_toward_with_half_life_at(
+                            steady_ewma,
+                            peak_half_life,
+                            now,
+                        );
                         if peak > best_single_bps {
                             best_single_bps = peak;
                         }
@@ -1011,7 +1071,7 @@ impl ProxyState {
                 }
             }
         }
-        if !any_qualified_peak || best_single_bps <= 0.0 {
+        if !any_qualified_ewma || best_single_bps <= 0.0 {
             return;
         }
         let threshold_bps = best_single_bps * DOWNLOAD_FLOOR_RATIO;
@@ -1302,6 +1362,16 @@ impl ProxyState {
         };
         entry.ewma_bps = Some(new_ewma);
         entry.sample_count = entry.sample_count.saturating_add(1);
+        if entry.sample_count >= 2 {
+            let new_steady = match entry.steady_ewma_bps {
+                Some(prev) => alpha * inst_bps + (1.0 - alpha) * prev,
+                None => inst_bps,
+            };
+            entry.steady_ewma_bps = Some(new_steady);
+            if entry.sample_count >= min_samples {
+                entry.update_decayed_steady_peak_with_half_life(new_steady, now, peak_half_life);
+            }
+        }
         if entry.sample_count >= min_samples {
             entry.update_decayed_peak_with_half_life(new_ewma, now, peak_half_life);
         }
@@ -2403,6 +2473,7 @@ impl LocalProxyServer {
     /// clean. Do not call during normal user traffic.
     pub async fn reset_scheduler_state_for_benchmark(&self) {
         let mut s = self.state.lock().await;
+        s.reset_generation = s.reset_generation.saturating_add(1);
         s.path_throughput.clear();
         s.path_fair_state.clear();
         s.path_rtt_jitter_ms.clear();
@@ -2725,14 +2796,15 @@ async fn handle_socks5(
     }
 
     // 5. Update Flow Telemetry & Stream Bidirectionally (flow remains pinned to selected_path)
-    {
+    let flow_gen = {
         let mut s = state.lock().await;
         s.active_flows += 1;
         s.total_flows += 1;
         s.socks5_flows += 1;
         *s.per_path_active.entry(selected_path.path_id.clone()).or_insert(0) += 1;
         *s.per_path_total.entry(selected_path.path_id.clone()).or_insert(0) += 1;
-    }
+        s.reset_generation
+    };
 
     let is_phone_path = is_phone_tethered_path(&selected_path);
     let (tx_bytes, rx_bytes, remote_error) = relay_bidirectional_data_with_metrics(
@@ -2756,7 +2828,7 @@ async fn handle_socks5(
         s.total_tx_bytes = s.total_tx_bytes.saturating_add(tx_bytes);
         s.total_rx_bytes = s.total_rx_bytes.saturating_add(rx_bytes);
         let stream_ok = !remote_error && !(tx_bytes > 0 && rx_bytes == 0);
-        s.record_flow_outcome(!remote_error);
+        s.record_flow_outcome_for_gen(flow_gen, !remote_error);
         let now = Instant::now();
         s.record_path_outcome_at(&selected_path.path_id, stream_ok, now);
         if !stream_ok || connect_ms >= STREAMING_STALL_CONNECT_THRESHOLD_MS {
@@ -3002,14 +3074,15 @@ async fn handle_http_connect(
     }
 
     // Telemetry & Streaming (flow remains pinned to selected_path for its entire lifetime)
-    {
+    let flow_gen = {
         let mut s = state.lock().await;
         s.active_flows += 1;
         s.total_flows += 1;
         s.http_connect_flows += 1;
         *s.per_path_active.entry(selected_path.path_id.clone()).or_insert(0) += 1;
         *s.per_path_total.entry(selected_path.path_id.clone()).or_insert(0) += 1;
-    }
+        s.reset_generation
+    };
 
     let is_phone_path = is_phone_tethered_path(&selected_path);
     let (tx_bytes, rx_bytes, remote_error) = relay_bidirectional_data_with_metrics(
@@ -3032,7 +3105,7 @@ async fn handle_http_connect(
         s.total_tx_bytes = s.total_tx_bytes.saturating_add(tx_bytes);
         s.total_rx_bytes = s.total_rx_bytes.saturating_add(rx_bytes);
         let stream_ok = !remote_error && !(tx_bytes > 0 && rx_bytes == 0);
-        s.record_flow_outcome(!remote_error);
+        s.record_flow_outcome_for_gen(flow_gen, !remote_error);
         let now = Instant::now();
         s.record_path_outcome_at(&selected_path.path_id, stream_ok, now);
         if !stream_ok || connect_ms >= STREAMING_STALL_CONNECT_THRESHOLD_MS {
@@ -6153,5 +6226,56 @@ mod tests {
             fail_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2,
             "Grace window must retry before giving up"
         );
+    }
+
+    #[test]
+    fn t1_never_worse_ignores_transient_sec0_burst_peak() {
+        let now = Instant::now();
+        let mut s = ProxyState::new();
+        s.process_epoch = now - Duration::from_secs(60);
+
+        s.record_throughput_sample_at("wan-wifi", 8_750_000, Duration::from_secs(1), now - Duration::from_secs(20), 8);
+        for sec_ago in [18u64, 16, 14, 12, 10] {
+            s.record_throughput_sample_at("wan-wifi", 5_000_000, Duration::from_secs(1), now - Duration::from_secs(sec_ago), 8);
+        }
+        s.recent_combined_samples.clear();
+        for sec_ago in [9u64, 7, 5, 3, 1, 0] {
+            let t = now - Duration::from_secs(sec_ago);
+            s.record_throughput_sample_at("wan-wifi", 5_000_000, Duration::from_secs(1), t, 8);
+            s.record_throughput_sample_at("wan-usb", 1_500_000, Duration::from_secs(1), t, 8);
+        }
+        assert!(
+            !s.is_boost_paused_now(),
+            "Transient sec-0 burst peak (70 Mbps) must not cause false Boost pause when steady combined (52 Mbps) beats steady Wi-Fi EWMA (~40 Mbps)"
+        );
+        assert_eq!(s.boost_pause_events_total, 0);
+    }
+
+    #[tokio::test]
+    async fn t1_benchmark_reset_generation_blocks_stale_flow_outcomes() {
+        let server = LocalProxyServer::new(LocalProxyConfig::default(), Arc::new(Mutex::new(WanPathRegistry::new())));
+        let old_gen = {
+            let mut s = server.state.lock().await;
+            for _ in 0..9 {
+                s.record_flow_outcome(true);
+            }
+            s.reset_generation
+        };
+        server.reset_scheduler_state_for_benchmark().await;
+        {
+            let mut s = server.state.lock().await;
+            for _ in 0..10 {
+                s.record_flow_outcome_for_gen(old_gen, false);
+            }
+            assert!(!s.is_boost_paused_now(), "Stale pre-reset flow errors must be ignored after benchmark reset");
+            assert_eq!(s.boost_pause_events_total, 0);
+
+            let cur_gen = s.reset_generation;
+            for _ in 0..9 {
+                s.record_flow_outcome_for_gen(cur_gen, true);
+            }
+            s.record_flow_outcome_for_gen(cur_gen, false);
+            assert!(s.is_boost_paused_now(), "Current-generation >2% error rate must still pause Boost");
+        }
     }
 }

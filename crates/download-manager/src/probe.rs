@@ -13,6 +13,7 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct ProbeOptions {
     pub allow_private_hosts_for_tests: bool,
+    pub allow_html_response: bool,
     pub max_redirects: usize,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
@@ -24,6 +25,7 @@ impl Default for ProbeOptions {
     fn default() -> Self {
         Self {
             allow_private_hosts_for_tests: false,
+            allow_html_response: false,
             max_redirects: MAX_PROBE_REDIRECTS,
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(20),
@@ -218,6 +220,8 @@ pub async fn probe_download_url(raw_url: &str, opts: &ProbeOptions) -> DownloadR
                 content_type: get_meta.content_type.or(final_after_head.content_type),
                 has_content_disposition: get_meta.has_content_disposition
                     || final_after_head.has_content_disposition,
+                is_attachment_disposition: get_meta.is_attachment_disposition
+                    || final_after_head.is_attachment_disposition,
             }
         }
         Err(DownloadError::UpstreamHttp { status, .. }) if final_after_head.ok_status => {
@@ -243,7 +247,13 @@ pub async fn probe_download_url(raw_url: &str, opts: &ProbeOptions) -> DownloadR
         }
     };
 
-    check_not_unexpected_html(&merged.final_url, merged.content_type.as_deref())?;
+    check_not_unexpected_html(
+        &merged.final_url,
+        &merged.file_name,
+        merged.content_type.as_deref(),
+        merged.is_attachment_disposition,
+        opts.allow_html_response,
+    )?;
 
     let ext = extract_extension(&merged.file_name);
     let est_segments = if merged.range_supported {
@@ -285,6 +295,7 @@ struct RawProbeMeta {
     last_modified: Option<String>,
     content_type: Option<String>,
     has_content_disposition: bool,
+    is_attachment_disposition: bool,
 }
 
 struct RedirectProbeOutcome {
@@ -296,6 +307,7 @@ struct RedirectProbeOutcome {
     last_modified: Option<String>,
     content_type: Option<String>,
     has_content_disposition: bool,
+    is_attachment_disposition: bool,
     ok_status: bool,
 }
 
@@ -310,6 +322,7 @@ impl From<RedirectProbeOutcome> for RawProbeMeta {
             last_modified: v.last_modified,
             content_type: v.content_type,
             has_content_disposition: v.has_content_disposition,
+            is_attachment_disposition: v.is_attachment_disposition,
         }
     }
 }
@@ -359,6 +372,7 @@ async fn resolve_redirects_and_probe(
                 last_modified: None,
                 content_type: None,
                 has_content_disposition: false,
+                is_attachment_disposition: false,
                 ok_status: false,
             });
         }
@@ -389,6 +403,7 @@ async fn resolve_redirects_and_probe(
             last_modified: lm,
             content_type: ct,
             has_content_disposition: cd.is_some(),
+            is_attachment_disposition: is_attachment_cd(cd.as_deref()),
             ok_status: true,
         });
     }
@@ -469,13 +484,33 @@ async fn resolve_range_with_get(start_url: &Url, opts: &ProbeOptions) -> Downloa
             last_modified: lm,
             content_type: ct,
             has_content_disposition: cd.is_some(),
+            is_attachment_disposition: is_attachment_cd(cd.as_deref()),
         });
     }
 
     Err(DownloadError::TooManyRedirects(opts.max_redirects))
 }
 
-fn check_not_unexpected_html(url: &Url, content_type: Option<&str>) -> DownloadResult<()> {
+fn is_attachment_cd(cd: Option<&str>) -> bool {
+    let Some(raw) = cd else {
+        return false;
+    };
+    raw.split(';')
+        .next()
+        .map(|disp| disp.trim().eq_ignore_ascii_case("attachment"))
+        .unwrap_or(false)
+}
+
+fn check_not_unexpected_html(
+    url: &Url,
+    file_name: &str,
+    content_type: Option<&str>,
+    is_attachment_disposition: bool,
+    allow_html_override: bool,
+) -> DownloadResult<()> {
+    if allow_html_override || is_attachment_disposition {
+        return Ok(());
+    }
     let Some(ct) = content_type else {
         return Ok(());
     };
@@ -486,10 +521,13 @@ fn check_not_unexpected_html(url: &Url, content_type: Option<&str>) -> DownloadR
         .unwrap_or("")
         .to_ascii_lowercase();
     if mime == "text/html" || mime == "application/xhtml+xml" {
-        let ext = extract_extension(url.path()).unwrap_or_default();
-        if ext != "html" && ext != "htm" {
+        let url_ext = extract_extension(url.path()).unwrap_or_default();
+        let file_ext = extract_extension(file_name).unwrap_or_default();
+        let is_html_file = matches!(url_ext.as_str(), "html" | "htm")
+            || matches!(file_ext.as_str(), "html" | "htm");
+        if !is_html_file {
             return Err(DownloadError::UnexpectedHtmlResponse(format!(
-                "URL returned `{mime}` instead of a binary download"
+                "URL returned `{mime}` without attachment disposition"
             )));
         }
     }

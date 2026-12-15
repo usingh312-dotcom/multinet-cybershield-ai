@@ -372,6 +372,8 @@ pub struct AddDownloadRequest {
     pub segment_size_bytes: Option<u64>,
     pub speed_limit_bps: Option<u64>,
     pub allow_phone_over_1gb: Option<bool>,
+    #[serde(default)]
+    pub allow_html: Option<bool>,
     pub start_immediately: Option<bool>,
 }
 

@@ -9,7 +9,8 @@ import { useAppStore } from "../../store/appStore";
 import { resetDiagnosticsStore } from "../../store/diagnosticsStore";
 import { resetDownloadsStore } from "../../store/downloadsStore";
 import { resetSystemStore } from "../../store/systemStore";
-import type { DownloadDetail, DownloadRecord, DownloadSettings, DownloadSummary } from "../../api";
+import { NativeCommandError, type DownloadDetail, type DownloadRecord, type DownloadSettings, type DownloadSummary } from "../../api";
+import { mapDownloadDialogError } from "../../lib/downloadErrors";
 
 const SAMPLE_SETTINGS: DownloadSettings = {
   defaultDir: "C:\\Users\\Test\\Downloads",
@@ -356,7 +357,9 @@ describe("NM-08.X1 Multi-Link Download Manager UI", () => {
     await user.type(urlInput, "https://cdn.example.com/big.iso");
     await user.click(screen.getByRole("button", { name: "Check link" }));
 
-    expect(await screen.findByText(/Multi-link ready/i)).toBeInTheDocument();
+    expect(await screen.findByText("Fast download: supported")).toBeInTheDocument();
+    expect(screen.getByText("Host: cdn.example.com")).toBeInTheDocument();
+    expect(screen.queryByText(/application\/octet-stream/i)).not.toBeInTheDocument();
     const startBtn = screen.getByRole("button", { name: "Start download" });
     // Over 1 GB with phone connected must block Start until explicitly checked!
     expect(startBtn).toBeDisabled();
@@ -439,6 +442,183 @@ describe("NM-08.X1 Multi-Link Download Manager UI", () => {
     const dialog = screen.getByRole("dialog");
     await user.type(within(dialog).getByLabelText("Download URL (HTTPS / HTTP)"), "http://169.254.169.254/latest");
     await user.click(within(dialog).getByRole("button", { name: "Check link" }));
-    expect(await screen.findByText(/internal hosts are not allowed/i)).toBeInTheDocument();
+    expect(
+      await within(dialog).findByText(
+        "This link points to a restricted or local network address and cannot be downloaded.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText(/internal hosts are not allowed/i)).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Details" }));
+    expect(within(dialog).getByText(/internal hosts are not allowed/i)).toBeInTheDocument();
+  });
+});
+
+describe("NM-08.X1b Add-download dialog fixes", () => {
+  it("maps backend error codes and video hosts to plain user messages without command names or MIME types", () => {
+    const htmlErr = new NativeCommandError(
+      "probe_download_url",
+      "server returned HTML instead of downloadable content (text/html; charset=utf-8)",
+      false,
+      "unexpected_html",
+      false,
+    );
+
+    const ytMapped = mapDownloadDialogError(htmlErr, "https://www.youtube.com/watch?v=abc123");
+    expect(ytMapped.headline).toBe("Video websites are not supported in this download manager.");
+    expect(ytMapped.canDownloadAnyway).toBe(false);
+
+    const shortYt = mapDownloadDialogError(htmlErr, "https://youtu.be/abc123");
+    expect(shortYt.headline).toBe("Video websites are not supported in this download manager.");
+
+    const igMapped = mapDownloadDialogError(htmlErr, "https://www.instagram.com/reel/xyz/");
+    expect(igMapped.headline).toBe("Video websites are not supported in this download manager.");
+
+    const htmlMapped = mapDownloadDialogError(htmlErr, "https://example.com/get-installer");
+    expect(htmlMapped.headline).toBe(
+      "This looks like a web page, not a file. Paste the direct link to the file (for example ending in .zip, .mp4, .exe or .pdf).",
+    );
+    expect(htmlMapped.headline).not.toMatch(/probe_download_url|text\/html/i);
+    expect(htmlMapped.canDownloadAnyway).toBe(true);
+    expect(htmlMapped.details).toContain("text/html");
+
+    const auth401 = mapDownloadDialogError(
+      new NativeCommandError("probe_download_url", "HTTP 401 from server: unauthorized", false, "http_401", false),
+      "https://example.com/private.zip",
+    );
+    expect(auth401.headline).toBe("This link needs a login or does not allow downloads.");
+
+    const auth403 = mapDownloadDialogError(
+      new NativeCommandError("probe_download_url", "HTTP 403 from server: forbidden", false, "http_403", false),
+      "https://example.com/forbidden.zip",
+    );
+    expect(auth403.headline).toBe("This link needs a login or does not allow downloads.");
+
+    const notFound404 = mapDownloadDialogError(
+      new NativeCommandError("probe_download_url", "HTTP 404 from server: not found", false, "http_404", false),
+      "https://example.com/missing.zip",
+    );
+    expect(notFound404.headline).toBe("File not found. The link may have expired.");
+
+    const gone410 = mapDownloadDialogError(
+      new NativeCommandError("probe_download_url", "HTTP 410 from server: gone", false, "http_error", false),
+      "https://example.com/expired.zip",
+    );
+    expect(gone410.headline).toBe("File not found. The link may have expired.");
+
+    const rate429 = mapDownloadDialogError(
+      new NativeCommandError("probe_download_url", "HTTP 429 from server: slow down", false, "http_429", true),
+      "https://example.com/rate.zip",
+    );
+    expect(rate429.headline).toBe("Server is asking to slow down. Try again in a few minutes.");
+  });
+
+  it("enforces probe-before-start, clears errors on URL change, supports Download anyway, and collapses Advanced options", async () => {
+    resetStores();
+    const calls: Array<{ cmd: string; args: unknown }> = [];
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      calls.push({ cmd: command, args });
+      switch (command) {
+        case "list_downloads":
+          return [];
+        case "get_download_summary":
+          return makeSummary({ activeCount: 0, completedCount: 0, totalSpeedBps: 0 });
+        case "get_download_settings":
+          return SAMPLE_SETTINGS;
+        case "list_network_interfaces":
+          return [];
+        case "probe_download_url": {
+          const payload = (args ?? {}) as { url?: string; allowHtml?: boolean };
+          if (!payload.allowHtml && payload.url?.includes("/web-landing")) {
+            throw new NativeCommandError(
+              "probe_download_url",
+              "server returned HTML instead of downloadable content (text/html; charset=utf-8)",
+              false,
+              "unexpected_html",
+              false,
+            );
+          }
+          return {
+            urlRedacted: payload.url ?? "https://cdn.example.com/file.bin",
+            finalUrlRedacted: "https://mirror.cdn.example.com/mislabeled.bin",
+            fileName: "mislabeled.bin",
+            fileExt: "bin",
+            contentLength: 1024 * 1024,
+            rangeSupported: false,
+            etag: null,
+            lastModified: null,
+            contentType: "text/html; charset=utf-8",
+            estimatedSegments: 1,
+            requiresOver1gbConfirm: false,
+          };
+        }
+        case "add_download":
+          return ACTIVE_DOWNLOAD;
+        default:
+          return null;
+      }
+    });
+
+    const user = userEvent.setup();
+    render(<DownloadsPage />);
+
+    const addBtns = await screen.findAllByRole("button", { name: "Add download" });
+    await user.click(addBtns[0]);
+    const dialog = screen.getByRole("dialog");
+
+    // Advanced options collapsed by default; Start download disabled before Check link succeeds
+    const startBtn = within(dialog).getByRole("button", { name: "Start download" });
+    expect(startBtn).toBeDisabled();
+    expect(within(dialog).queryByLabelText("Parallel parts per connection")).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("Expected SHA-256 checksum (optional)")).not.toBeInTheDocument();
+
+    // Expand Advanced options shows those two inputs
+    await user.click(within(dialog).getByRole("button", { name: /Advanced options/i }));
+    expect(within(dialog).getByLabelText("Parallel parts per connection")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("Expected SHA-256 checksum (optional)")).toBeInTheDocument();
+
+    // Video URL -> friendly message, no Download anyway button, Start still disabled
+    const urlInput = within(dialog).getByLabelText("Download URL (HTTPS / HTTP)");
+    await user.type(urlInput, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    await user.click(within(dialog).getByRole("button", { name: "Check link" }));
+    expect(
+      await within(dialog).findByText("Video websites are not supported in this download manager."),
+    ).toBeInTheDocument();
+    expect(within(dialog).getAllByRole("alert")).toHaveLength(1);
+    expect(within(dialog).queryByRole("button", { name: "Download anyway" })).not.toBeInTheDocument();
+    expect(startBtn).toBeDisabled();
+
+    // Editing URL clears the error immediately
+    await user.clear(urlInput);
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+
+    // HTML rejection -> friendly message without command/MIME in Simple Mode + Download anyway + Details expander
+    await user.type(urlInput, "https://cdn.example.com/web-landing");
+    await user.click(within(dialog).getByRole("button", { name: "Check link" }));
+    expect(
+      await within(dialog).findByText(
+        "This looks like a web page, not a file. Paste the direct link to the file (for example ending in .zip, .mp4, .exe or .pdf).",
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText(/probe_download_url/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/text\/html/i)).not.toBeInTheDocument();
+    expect(startBtn).toBeDisabled();
+
+    // Expanding Details shows raw detail
+    await user.click(within(dialog).getByRole("button", { name: "Details" }));
+    expect(within(dialog).getByTestId("download-error-details")).toHaveTextContent("text/html");
+
+    // Clicking Download anyway re-probes with allowHtml: true and enables Start download
+    await user.click(within(dialog).getByRole("button", { name: "Download anyway" }));
+    expect(await within(dialog).findByText("Fast download: not supported (one connection)")).toBeInTheDocument();
+    expect(within(dialog).getByText("Host: mirror.cdn.example.com")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument();
+    expect(startBtn).toBeEnabled();
+
+    await user.click(startBtn);
+    await waitFor(() => {
+      const addCall = calls.find((c) => c.cmd === "add_download");
+      expect(addCall).toBeDefined();
+      expect((addCall?.args as { request?: { allowHtml?: boolean } })?.request?.allowHtml).toBe(true);
+    });
   });
 });

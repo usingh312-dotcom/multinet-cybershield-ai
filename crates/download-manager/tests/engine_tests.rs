@@ -215,6 +215,65 @@ async fn spawn_mock_server(state: MockServerState) -> SocketAddr {
             get(|| async { StatusCode::NOT_FOUND }).head(|| async { StatusCode::NOT_FOUND }),
         )
         .route(
+            "/attachment_html",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_LENGTH, "25")
+                    .header(header::CONTENT_DISPOSITION, "attachment; filename=\"export.dat\"")
+                    .body(Body::from("<html>export</html>123456"))
+                    .unwrap()
+            })
+            .head(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_LENGTH, "25")
+                    .header(header::CONTENT_DISPOSITION, "attachment; filename=\"export.dat\"")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/page.html",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_LENGTH, "19")
+                    .body(Body::from("<html>article</html>"))
+                    .unwrap()
+            })
+            .head(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_LENGTH, "19")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
+            "/mislabeled_bin",
+            get(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_LENGTH, "16")
+                    .body(Body::from("0123456789abcdef"))
+                    .unwrap()
+            })
+            .head(|| async {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                    .header(header::CONTENT_LENGTH, "16")
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        )
+        .route(
             "/rfc5987",
             get(|| async {
                 Response::builder()
@@ -411,6 +470,91 @@ async fn probe_rejects_excessive_redirects_and_unexpected_html() {
 
     let err_html = probe_download_url(&format!("http://{addr_html}/file.bin"), &opts).await;
     assert!(matches!(err_html, Err(DownloadError::UnexpectedHtmlResponse(_))));
+}
+
+#[tokio::test]
+async fn probe_html_rejection_rule_respects_attachment_extension_and_override() {
+    let payload = Arc::new(deterministic_payload(64));
+    let addr = spawn_mock_server(MockServerState {
+        payload,
+        etag: "\"html-rule\"".into(),
+        last_modified: "Wed, 14 Dec 2026 10:00:00 GMT".into(),
+        range_enabled: false,
+        fail_first_n_gets: Arc::new(AtomicUsize::new(0)),
+        fail_status: StatusCode::SERVICE_UNAVAILABLE,
+        html_mode: false,
+        head_lies_range_get_200: false,
+        observed_range_requests: Arc::new(AtomicUsize::new(0)),
+    })
+    .await;
+
+    let default_opts = ProbeOptions {
+        allow_private_hosts_for_tests: true,
+        allow_html_response: false,
+        ..Default::default()
+    };
+
+    // 1. text/html WITH Content-Disposition: attachment -> allowed even when filename != .html
+    let attach_res = probe_download_url(&format!("http://{addr}/attachment_html"), &default_opts)
+        .await
+        .expect("Content-Disposition: attachment should bypass unexpected_html");
+    assert_eq!(attach_res.file_name, "export.dat");
+
+    // 2. text/html WITH .html URL/filename extension (no attachment header) -> allowed
+    let ext_res = probe_download_url(&format!("http://{addr}/page.html"), &default_opts)
+        .await
+        .expect(".html filename should bypass unexpected_html");
+    assert_eq!(ext_res.file_name, "page.html");
+
+    // 3. Mislabeled text/html without attachment and non-html extension -> rejected by default
+    let rejected = probe_download_url(&format!("http://{addr}/mislabeled_bin"), &default_opts).await;
+    assert!(matches!(rejected, Err(DownloadError::UnexpectedHtmlResponse(_))));
+
+    // 4. Explicit "Download anyway" override -> succeeds through probe + AddDownloadRequest
+    let override_opts = ProbeOptions {
+        allow_private_hosts_for_tests: true,
+        allow_html_response: true,
+        ..Default::default()
+    };
+    let ok_res = probe_download_url(&format!("http://{addr}/mislabeled_bin"), &override_opts)
+        .await
+        .expect("allow_html_response=true should permit explicit Download anyway");
+    assert_eq!(ok_res.file_name, "mislabeled_bin");
+
+    let tmp = TempDir::new().unwrap();
+    let pool = setup_test_db(&tmp).await;
+    let mut cfg = DownloadRuntimeConfig::new(tmp.path().join("dl"));
+    cfg.allow_private_hosts_for_tests = true;
+    let mgr = DownloadManager::initialize(pool, cfg, PhoneBudgetBridge::new(0, 0, 0, 0), None)
+        .await
+        .unwrap();
+
+    let rec = mgr
+        .add_download(AddDownloadRequest {
+            url: format!("http://{addr}/mislabeled_bin"),
+            dest_dir: None,
+            file_name: Some("override.bin".into()),
+            expected_sha256: None,
+            link_policy: Some(LinkPolicy::Balanced),
+            connections_per_link: Some(1),
+            segment_size_bytes: None,
+            speed_limit_bps: None,
+            allow_phone_over_1gb: None,
+            allow_html: Some(true),
+            start_immediately: Some(true),
+        })
+        .await
+        .expect("AddDownloadRequest allow_html=true should succeed");
+
+    for _ in 0..80 {
+        let cur = mgr.get_download_record(&rec.id).await.unwrap().unwrap();
+        if cur.status == DownloadStatus::Completed {
+            assert_eq!(cur.downloaded_bytes, 16);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("allow_html override download did not complete");
 }
 
 #[tokio::test]
@@ -685,6 +829,7 @@ async fn end_to_end_segmented_download_verifies_sha256_and_dual_links() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -746,6 +891,7 @@ async fn end_to_end_http_200_single_conn_fallback_works() {
             segment_size_bytes: None,
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -801,6 +947,7 @@ async fn pause_resume_and_crash_recovery_preserve_integrity() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: Some(128 * 1024),
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -876,6 +1023,7 @@ async fn retries_transient_503_and_handles_checksum_mismatch() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await;
@@ -941,6 +1089,7 @@ async fn live_adapter_failover_completes_when_wifi_drops_mid_transfer() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: Some(1024 * 1024),
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -1016,6 +1165,7 @@ async fn queue_enforces_max_concurrent_downloads_and_settings_persist() {
             segment_size_bytes: None,
             speed_limit_bps: Some(64 * 1024),
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -1031,6 +1181,7 @@ async fn queue_enforces_max_concurrent_downloads_and_settings_persist() {
             segment_size_bytes: None,
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -1139,6 +1290,7 @@ async fn end_to_end_http_through_local_proxy_routes_with_x_multinet_bulk() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -1429,6 +1581,7 @@ async fn end_to_end_404_fails_permanently_cleanly() {
             segment_size_bytes: None,
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await;
@@ -1468,6 +1621,7 @@ async fn end_to_end_cancel_with_delete_partial_cleans_up_part_file() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: Some(64 * 1024),
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -1513,6 +1667,7 @@ async fn end_to_end_checksum_mismatch_rejects_corrupted_file_and_retry_fixes() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -1553,6 +1708,7 @@ async fn end_to_end_destination_traversal_and_bad_sha256_rejected_on_add() {
             segment_size_bytes: None,
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: None,
         })
         .await;
@@ -1569,6 +1725,7 @@ async fn end_to_end_destination_traversal_and_bad_sha256_rejected_on_add() {
             segment_size_bytes: None,
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: None,
         })
         .await;
@@ -1609,6 +1766,7 @@ async fn end_to_end_pause_all_resume_all_and_clear_completed() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(false),
         })
         .await
@@ -1692,6 +1850,7 @@ async fn end_to_end_live_phone_budget_100pct_halts_phone_only_download() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await

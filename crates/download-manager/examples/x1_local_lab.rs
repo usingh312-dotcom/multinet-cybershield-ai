@@ -493,6 +493,7 @@ async fn main() {
             segment_size_bytes: Some(4 * 1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -531,6 +532,7 @@ async fn main() {
             segment_size_bytes: Some(4 * 1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -572,6 +574,7 @@ async fn main() {
             segment_size_bytes: Some(2 * 1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -616,6 +619,7 @@ async fn main() {
             segment_size_bytes: None,
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -648,6 +652,7 @@ async fn main() {
             segment_size_bytes: Some(2 * 1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -691,6 +696,7 @@ async fn main() {
             segment_size_bytes: Some(2 * 1024 * 1024),
             speed_limit_bps: Some(1_024 * 1024),
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -739,6 +745,7 @@ async fn main() {
             segment_size_bytes: Some(2 * 1024 * 1024),
             speed_limit_bps: Some(2 * 1024 * 1024), // 2 MiB/s = 16.777 Mbps
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -787,6 +794,7 @@ async fn main() {
             segment_size_bytes: Some(1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: None,
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await
@@ -841,7 +849,8 @@ async fn main() {
                 segment_size_bytes: Some(2 * 1024 * 1024),
                 speed_limit_bps: None,
                 allow_phone_over_1gb: None,
-                start_immediately: Some(true),
+                allow_html: None,
+            start_immediately: Some(true),
             })
             .await
             .unwrap();
@@ -896,6 +905,7 @@ async fn main() {
             segment_size_bytes: Some(16 * 1024 * 1024),
             speed_limit_bps: None,
             allow_phone_over_1gb: Some(true),
+            allow_html: None,
             start_immediately: Some(true),
         })
         .await

@@ -1106,6 +1106,7 @@ export type AddDownloadRequest = {
   segmentSizeBytes?: number;
   speedLimitBps?: number;
   allowPhoneOver1gb?: boolean;
+  allowHtml?: boolean;
   startImmediately?: boolean;
 };
 
@@ -1116,8 +1117,14 @@ export type IntegrityVerificationResult = {
   matched: boolean | null;
 };
 
-export async function probeDownloadUrl(url: string): Promise<DownloadProbeResult> {
-  return invokeNative<DownloadProbeResult>("probe_download_url", { url });
+export async function probeDownloadUrl(
+  url: string,
+  allowHtml = false,
+): Promise<DownloadProbeResult> {
+  return invokeNative<DownloadProbeResult>("probe_download_url", {
+    url,
+    ...(allowHtml ? { allowHtml: true } : {}),
+  });
 }
 
 export async function addDownload(request: AddDownloadRequest): Promise<DownloadRecord> {

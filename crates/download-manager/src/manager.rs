@@ -190,9 +190,18 @@ impl DownloadManager {
     }
 
     pub async fn probe_url(&self, raw_url: &str) -> DownloadResult<ProbeResult> {
+        self.probe_url_with_options(raw_url, false).await
+    }
+
+    pub async fn probe_url_with_options(
+        &self,
+        raw_url: &str,
+        allow_html_response: bool,
+    ) -> DownloadResult<ProbeResult> {
         let cfg = self.inner.runtime_cfg.lock().await.clone();
         let opts = ProbeOptions {
             allow_private_hosts_for_tests: cfg.allow_private_hosts_for_tests,
+            allow_html_response,
             proxy_addr: cfg.proxy_addr,
             ..Default::default()
         };
@@ -216,7 +225,9 @@ impl DownloadManager {
             .unwrap_or(&settings.default_dir);
         let dest_dir = validate_destination_dir(Path::new(dest_dir_raw), cfg.approved_roots.as_deref())?;
 
-        let probe = self.probe_url(&req.url).await?;
+        let probe = self
+            .probe_url_with_options(&req.url, req.allow_html.unwrap_or(false))
+            .await?;
 
         let link_policy = req.link_policy.unwrap_or(settings.default_link_policy);
         let allow_phone_over_1gb = req.allow_phone_over_1gb.unwrap_or(false);

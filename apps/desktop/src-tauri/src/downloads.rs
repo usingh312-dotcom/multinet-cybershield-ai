@@ -369,13 +369,16 @@ async fn sync_reset_from_diag_if_needed(
 #[tauri::command]
 pub async fn probe_download_url<R: Runtime>(
     url: String,
+    allow_html: Option<bool>,
     app: AppHandle<R>,
     state: tauri::State<'_, DownloadState>,
     db: tauri::State<'_, DatabaseState>,
     diag: tauri::State<'_, Arc<DiagnosticsState>>,
 ) -> Result<ProbeResult, IpcError> {
     let mgr = state.get_or_init(&app, &db, &diag).await?;
-    mgr.probe_url(&url).await.map_err(map_dl_err)
+    mgr.probe_url_with_options(&url, allow_html.unwrap_or(false))
+        .await
+        .map_err(map_dl_err)
 }
 
 #[tauri::command]

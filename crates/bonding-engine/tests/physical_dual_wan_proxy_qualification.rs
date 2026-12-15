@@ -81,17 +81,14 @@ fn discover_live_physical_wans() -> Vec<PhysicalAdapterInfo> {
 
     let mut wans = Vec::new();
     for iface in interfaces {
-        let name_lower = iface.name.to_lowercase();
-        let desc_lower = iface.description.to_lowercase();
-
-        // Identify physical internet sharing / cellular tethering or Wi-Fi
-        let is_match = name_lower.contains("ethernet 2")
-            || desc_lower.contains("remote ndis")
-            || desc_lower.contains("internet sharing")
-            || name_lower.contains("wi-fi")
-            || name_lower.contains("wifi")
-            || desc_lower.contains("wireless")
-            || desc_lower.contains("802.11");
+        let meta = interface_discovery::classify_network_interface(&iface, None, None, None);
+        let is_match = matches!(
+            meta.category,
+            network_core::AdapterCategory::Wifi
+                | network_core::AdapterCategory::UsbTether
+                | network_core::AdapterCategory::MobileBroadband
+                | network_core::AdapterCategory::Ethernet
+        );
 
         let first_ipv4 = iface.addresses.iter().find_map(|ip| match ip {
             IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(*v4),

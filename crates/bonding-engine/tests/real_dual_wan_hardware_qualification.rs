@@ -205,20 +205,16 @@ pub fn discover_hardware_adapters() -> Result<(Option<DiscoveredAdapter>, Option
     let mut adapter_b: Option<DiscoveredAdapter> = None;
 
     for iface in &interfaces {
-        let name_lower = iface.name.to_lowercase();
-        let desc_lower = iface.description.to_lowercase();
+        let meta = interface_discovery::classify_network_interface(iface, None, None, None);
 
-        // Check for Adapter A (Ethernet 2 / Remote NDIS USB tethering)
-        let is_match_a = name_lower.contains("ethernet 2")
-            || desc_lower.contains("remote ndis")
-            || desc_lower.contains("internet sharing device");
+        // Select secondary tethered/cellular/ethernet adapter by classification (never hardcoded "Ethernet 2").
+        let is_match_a = matches!(
+            meta.category,
+            network_core::AdapterCategory::UsbTether | network_core::AdapterCategory::MobileBroadband
+        );
 
-        // Check for Adapter B (Wi-Fi / Realtek RTL8822CE)
-        let is_match_b = name_lower.contains("wi-fi")
-            || name_lower.contains("wifi")
-            || desc_lower.contains("wireless")
-            || desc_lower.contains("802.11")
-            || desc_lower.contains("rtl8822ce");
+        // Select primary Wi-Fi adapter by classification.
+        let is_match_b = meta.category == network_core::AdapterCategory::Wifi;
 
         let first_ipv4 = iface.addresses.iter().find_map(|ip| match ip {
             IpAddr::V4(v4) => Some(*v4),
@@ -251,7 +247,7 @@ pub fn discover_hardware_adapters() -> Result<(Option<DiscoveredAdapter>, Option
 
         if is_match_a && adapter_a.is_none() {
             adapter_a = Some(DiscoveredAdapter {
-                role: "Adapter A (Ethernet 2 / RNDIS)".to_string(),
+                role: "Adapter A (USB tether / RNDIS)".to_string(),
                 name: iface.name.clone(),
                 description: iface.description.clone(),
                 guid: iface.id.clone(),

@@ -26,8 +26,12 @@
     .\scripts\mode_a_failover_test.ps1 -AdapterName "Ethernet 2" -Workload streaming
 #>
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$AdapterName,
+    [string]$AdapterName = "",
+
+    [ValidateSet("", "wifi", "usb_tether", "secondary")]
+    [string]$Role = "",
+
+    [int]$InterfaceIndex = 0,
 
     [ValidateSet("multi-conn", "streaming")]
     [string]$Workload = "multi-conn",
@@ -38,6 +42,29 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Resolve adapter dynamically by InterfaceIndex, Role (classification), or explicit AdapterName
+if (-not $AdapterName) {
+    $up = Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }
+    if ($InterfaceIndex -gt 0) {
+        $match = $up | Where-Object { $_.ifIndex -eq $InterfaceIndex } | Select-Object -First 1
+    } elseif ($Role -eq "wifi") {
+        $match = $up | Where-Object { $_.InterfaceDescription -match 'Wi-?Fi|Wireless|802\.11' -or $_.Name -match '^Wi-?Fi' } | Select-Object -First 1
+    } elseif ($Role -eq "usb_tether" -or $Role -eq "secondary") {
+        $match = $up | Where-Object { $_.InterfaceDescription -match 'Remote NDIS|RNDIS|Internet Sharing|USB|Android|Apple Mobile' } | Select-Object -First 1
+        if (-not $match) {
+            $match = $up | Where-Object { $_.InterfaceDescription -notmatch 'Wi-?Fi|Wireless|802\.11|Bluetooth|Virtual|TAP|VPN|Wintun' } | Select-Object -First 1
+        }
+    } else {
+        Write-Error "Provide -AdapterName, -InterfaceIndex, or -Role (wifi | usb_tether | secondary)."
+        exit 1
+    }
+    if (-not $match) {
+        Write-Error "No Up physical adapter matched Role='$Role' InterfaceIndex=$InterfaceIndex."
+        exit 1
+    }
+    $AdapterName = $match.Name
+}
 
 # Verify Administrator elevation for netsh interface toggle
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -71,6 +98,9 @@ $argsList = @(
     "--output-dir", $logDir,
     "--output-tag", $safeTag
 )
+if ($Role -eq "usb_tether" -or $Role -eq "secondary" -or $InterfaceIndex -gt 0) {
+    $argsList += @("--adapter-b-name", $AdapterName)
+}
 
 Write-Host "Starting Mode A failover test: adapter='$AdapterName', workload='$Workload', duration=${totalSecs}s"
 "START $(Get-Date -Format 'o') adapter=$AdapterName workload=$Workload" | Out-File -FilePath $eventLog -Encoding UTF8

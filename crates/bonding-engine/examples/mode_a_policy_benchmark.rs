@@ -14,8 +14,8 @@ use bonding_engine::local_proxy::{
 };
 use bonding_engine::wan_registry::{WanPathRecord, WanPathRegistry, WanPolicy};
 use bonding_engine::PathHealth;
-use interface_discovery::discover_interfaces;
-use network_core::{InterfaceKind, OperationalStatus};
+use interface_discovery::{discover_interfaces, discover_interfaces_classified, AdapterMetadata};
+use network_core::{AdapterCategory, InterfaceKind, NetworkInterface, OperationalStatus};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{create_dir_all, File};
@@ -195,6 +195,10 @@ struct CliConfig {
     preflight_only: bool,
     no_bookend: bool,
     list_adapters: bool,
+    adapter_a_name: Option<String>,
+    adapter_b_name: Option<String>,
+    adapter_a_ifindex: Option<u32>,
+    adapter_b_ifindex: Option<u32>,
     show_help: bool,
 }
 
@@ -217,6 +221,10 @@ fn print_help() {
            --output-tag <string>                 Suffix tag appended to CSV and summary filenames\n\
            --expect-upstream <same|independent>  Abort before any trial if detected public-IP upstream contradicts expectation\n\
            --max-adapter-b-mib <n>               Abort session cleanly (saving partial results) if Adapter B RX exceeds N MiB (default: 600)\n\
+           --adapter-a-name <name>               Select primary adapter by OS name (or substring) instead of classification order\n\
+           --adapter-b-name <name>               Select secondary adapter by OS name (or substring, e.g. \"Ethernet 3\")\n\
+           --adapter-a-ifindex <n>               Select primary adapter by OS ifIndex\n\
+           --adapter-b-ifindex <n>               Select secondary adapter by OS ifIndex\n\
            --list-adapters                       Enumerate all OS adapters (INCLUDED/EXCLUDED + reason, masked IP) and exit\n\
            --help, -h                            Show this help message and exit"
     );
@@ -242,6 +250,10 @@ fn parse_cli() -> Result<CliConfig, String> {
         preflight_only: false,
         no_bookend: false,
         list_adapters: false,
+        adapter_a_name: None,
+        adapter_b_name: None,
+        adapter_a_ifindex: None,
+        adapter_b_ifindex: None,
         show_help: false,
     };
 
@@ -407,6 +419,30 @@ fn parse_cli() -> Result<CliConfig, String> {
                 cfg.output_dir = PathBuf::from(next_val(i)?);
                 i += 2;
             }
+            "--adapter-a-name" => {
+                cfg.adapter_a_name = Some(next_val(i)?.trim().to_string());
+                i += 2;
+            }
+            "--adapter-b-name" => {
+                cfg.adapter_b_name = Some(next_val(i)?.trim().to_string());
+                i += 2;
+            }
+            "--adapter-a-ifindex" => {
+                cfg.adapter_a_ifindex = Some(
+                    next_val(i)?
+                        .parse()
+                        .map_err(|e| format!("invalid --adapter-a-ifindex: {e}"))?,
+                );
+                i += 2;
+            }
+            "--adapter-b-ifindex" => {
+                cfg.adapter_b_ifindex = Some(
+                    next_val(i)?
+                        .parse()
+                        .map_err(|e| format!("invalid --adapter-b-ifindex: {e}"))?,
+                );
+                i += 2;
+            }
             "--output-tag" => {
                 let raw = next_val(i)?.trim();
                 if raw.is_empty() {
@@ -462,13 +498,32 @@ struct LiveAdapter {
     role_tag: &'static str,
 }
 
-/// Dynamically enumerates all active physical WAN-capable adapters (Wi-Fi, Ethernet, USB tethering),
-/// using stable interface IDs and excluding virtual, loopback, Bluetooth PAN, and VPN adapters.
-fn discover_physical_adapters() -> Result<Vec<LiveAdapter>, String> {
-    let ifaces = discover_interfaces().map_err(|e| format!("discover_interfaces failed: {e}"))?;
-    let mut adapters = Vec::new();
+/// Selects active physical WAN adapters by classification (`Wifi` / `UsbTether` / `MobileBroadband` / `Ethernet`)
+/// with optional explicit `--adapter-a-*` / `--adapter-b-*` name or `ifIndex` overrides — never hardcoded names.
+fn select_physical_adapters(
+    classified: Vec<(NetworkInterface, AdapterMetadata)>,
+    adapter_a_name: Option<&str>,
+    adapter_b_name: Option<&str>,
+    adapter_a_ifindex: Option<u32>,
+    adapter_b_ifindex: Option<u32>,
+) -> Vec<LiveAdapter> {
+    let matches_selector = |a: &LiveAdapter, name_opt: Option<&str>, idx_opt: Option<u32>| -> bool {
+        if let Some(idx) = idx_opt {
+            if a.if_index == idx {
+                return true;
+            }
+        }
+        if let Some(needle) = name_opt {
+            let nl = needle.trim().to_lowercase();
+            if !nl.is_empty() && (a.name.to_lowercase() == nl || a.name.to_lowercase().contains(&nl)) {
+                return true;
+            }
+        }
+        false
+    };
 
-    for iface in ifaces {
+    let mut adapters = Vec::new();
+    for (iface, meta) in classified {
         if !iface.is_up || iface.operational_status != OperationalStatus::Up {
             continue;
         }
@@ -484,51 +539,29 @@ fn discover_physical_adapters() -> Result<Vec<LiveAdapter>, String> {
             _ => None,
         });
 
-        let name_l = iface.name.to_lowercase();
-        let desc_l = iface.description.to_lowercase();
-        let is_excluded = matches!(iface.kind, InterfaceKind::Loopback | InterfaceKind::Virtual)
-            || desc_l.contains("virtual")
-            || desc_l.contains("vmware")
-            || desc_l.contains("hyper-v")
-            || desc_l.contains("wintun")
-            || desc_l.contains("wireguard")
-            || desc_l.contains("tailscale")
-            || desc_l.contains("zerotier")
-            || desc_l.contains("tap-")
-            || desc_l.contains("openvpn")
-            || desc_l.contains("vpn")
-            || desc_l.contains("loopback")
-            || desc_l.contains("bluetooth")
-            || name_l.contains("vethernet")
-            || name_l.contains("wsl");
-        if is_excluded {
+        let explicitly_selected = adapter_a_ifindex == Some(iface.interface_index)
+            || adapter_b_ifindex == Some(iface.interface_index)
+            || adapter_a_name
+                .map(|n| iface.name.eq_ignore_ascii_case(n.trim()))
+                .unwrap_or(false)
+            || adapter_b_name
+                .map(|n| iface.name.eq_ignore_ascii_case(n.trim()))
+                .unwrap_or(false);
+
+        if meta.category.is_excluded() {
+            continue;
+        }
+        if meta.category == AdapterCategory::BluetoothPan && !explicitly_selected {
             continue;
         }
 
-        let is_usb_tether = desc_l.contains("remote ndis")
-            || desc_l.contains("rndis")
-            || name_l.contains("rndis")
-            || desc_l.contains("internet sharing")
-            || desc_l.contains("usb")
-            || desc_l.contains("android")
-            || desc_l.contains("apple mobile");
-        let is_wifi = iface.kind == InterfaceKind::Wifi
-            || name_l.contains("wi-fi")
-            || name_l.contains("wifi")
-            || desc_l.contains("wireless")
-            || desc_l.contains("802.11");
-        let is_eth = iface.kind == InterfaceKind::Ethernet || is_usb_tether || name_l.contains("ethernet");
-
-        if !is_wifi && !is_eth {
-            continue;
-        }
-
-        let (kind, role_tag) = if is_wifi {
-            (InterfaceKind::Wifi, "wifi")
-        } else if is_usb_tether {
-            (InterfaceKind::Ethernet, "usb_tether")
-        } else {
-            (InterfaceKind::Ethernet, "ethernet")
+        let (kind, role_tag) = match meta.category {
+            AdapterCategory::Wifi => (InterfaceKind::Wifi, "wifi"),
+            AdapterCategory::UsbTether => (InterfaceKind::Ethernet, "usb_tether"),
+            AdapterCategory::MobileBroadband => (InterfaceKind::Ethernet, "mobile_broadband"),
+            AdapterCategory::BluetoothPan => (InterfaceKind::Ethernet, "bluetooth"),
+            AdapterCategory::Ethernet => (InterfaceKind::Ethernet, "ethernet"),
+            AdapterCategory::Virtual => continue,
         };
 
         let stable_id = if iface.id.is_empty() {
@@ -551,23 +584,72 @@ fn discover_physical_adapters() -> Result<Vec<LiveAdapter>, String> {
         });
     }
 
-    // Deterministic order: Wi-Fi first (Adapter A), then USB tethering / Ethernet (Adapter B+)
+    // Deterministic order: Wi-Fi first (Adapter A), then USB tethering / Cellular / Ethernet (Adapter B+)
     adapters.sort_by_key(|a| match a.role_tag {
         "wifi" => (0u8, a.if_index),
         "usb_tether" => (1u8, a.if_index),
-        _ => (2u8, a.if_index),
+        "mobile_broadband" => (2u8, a.if_index),
+        "ethernet" => (3u8, a.if_index),
+        _ => (4u8, a.if_index),
     });
 
-    Ok(adapters)
+    if adapter_a_name.is_some() || adapter_a_ifindex.is_some() {
+        if let Some(pos) = adapters
+            .iter()
+            .position(|a| matches_selector(a, adapter_a_name, adapter_a_ifindex))
+        {
+            let chosen = adapters.remove(pos);
+            adapters.insert(0, chosen);
+        }
+    }
+    if adapter_b_name.is_some() || adapter_b_ifindex.is_some() {
+        if let Some(pos) = adapters
+            .iter()
+            .enumerate()
+            .find(|(idx, a)| *idx != 0 && matches_selector(a, adapter_b_name, adapter_b_ifindex))
+            .map(|(idx, _)| idx)
+        {
+            let chosen = adapters.remove(pos);
+            let target_idx = if adapters.is_empty() { 0 } else { 1 };
+            adapters.insert(target_idx, chosen);
+        }
+    }
+
+    adapters
 }
 
-/// Prints all OS network interfaces with INCLUDED / EXCLUDED status, exact reason, and masked IPv4.
+/// Dynamically enumerates all active physical WAN-capable adapters via `interface-discovery` classification.
+fn discover_physical_adapters_with_overrides(
+    adapter_a_name: Option<&str>,
+    adapter_b_name: Option<&str>,
+    adapter_a_ifindex: Option<u32>,
+    adapter_b_ifindex: Option<u32>,
+) -> Result<Vec<LiveAdapter>, String> {
+    let classified = discover_interfaces_classified()
+        .map_err(|e| format!("discover_interfaces_classified failed: {e}"))?;
+    Ok(select_physical_adapters(
+        classified,
+        adapter_a_name,
+        adapter_b_name,
+        adapter_a_ifindex,
+        adapter_b_ifindex,
+    ))
+}
+
+/// Prints all OS network interfaces with INCLUDED / EXCLUDED status, classification category, and masked IPv4.
 fn list_all_adapters_diagnostic() -> Result<(), String> {
     let ifaces = discover_interfaces().map_err(|e| format!("discover_interfaces failed: {e}"))?;
+    let classified = discover_interfaces_classified().ok();
     println!("=== Discovered OS Network Interfaces ({}) ===", ifaces.len());
-    for iface in ifaces {
-        let name_l = iface.name.to_lowercase();
-        let desc_l = iface.description.to_lowercase();
+    for iface in &ifaces {
+        let meta = classified
+            .as_ref()
+            .and_then(|list| {
+                list.iter()
+                    .find(|(c, _)| c.interface_index == iface.interface_index)
+                    .map(|(_, m)| m.clone())
+            })
+            .unwrap_or_else(|| interface_discovery::classify_network_interface(iface, None, None, None));
         let first_v4 = iface.addresses.iter().find_map(|ip| match ip {
             IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(*v4),
             _ => None,
@@ -584,47 +666,28 @@ fn list_all_adapters_diagnostic() -> Result<(), String> {
             )
         } else if first_v4.is_none() {
             ("EXCLUDED", "no non-loopback/non-link-local IPv4".to_string())
-        } else if matches!(iface.kind, InterfaceKind::Loopback | InterfaceKind::Virtual)
-            || desc_l.contains("virtual")
-            || desc_l.contains("vmware")
-            || desc_l.contains("hyper-v")
-            || desc_l.contains("wintun")
-            || desc_l.contains("wireguard")
-            || desc_l.contains("tailscale")
-            || desc_l.contains("zerotier")
-            || desc_l.contains("tap-")
-            || desc_l.contains("openvpn")
-            || desc_l.contains("vpn")
-            || desc_l.contains("loopback")
-            || desc_l.contains("bluetooth")
-            || name_l.contains("vethernet")
-            || name_l.contains("wsl")
-        {
-            ("EXCLUDED", "virtual/loopback/VPN/Bluetooth adapter".to_string())
         } else {
-            let is_usb_tether = desc_l.contains("remote ndis")
-                || desc_l.contains("rndis")
-                || name_l.contains("rndis")
-                || desc_l.contains("internet sharing")
-                || desc_l.contains("usb")
-                || desc_l.contains("android")
-                || desc_l.contains("apple mobile");
-            let is_wifi = iface.kind == InterfaceKind::Wifi
-                || name_l.contains("wi-fi")
-                || name_l.contains("wifi")
-                || desc_l.contains("wireless")
-                || desc_l.contains("802.11");
-            let is_eth = iface.kind == InterfaceKind::Ethernet
-                || is_usb_tether
-                || name_l.contains("ethernet");
-            if is_wifi {
-                ("INCLUDED", "physical Wi-Fi adapter".to_string())
-            } else if is_usb_tether {
-                ("INCLUDED", "physical USB/RNDIS tethering adapter".to_string())
-            } else if is_eth {
-                ("INCLUDED", "physical Ethernet adapter".to_string())
-            } else {
-                ("EXCLUDED", format!("unsupported interface kind {:?}", iface.kind))
+            match meta.category {
+                AdapterCategory::Virtual | AdapterCategory::BluetoothPan => (
+                    "EXCLUDED",
+                    format!("category={} adapter", meta.category.as_str()),
+                ),
+                AdapterCategory::Wifi => (
+                    "INCLUDED",
+                    format!("category=wifi ({}) os_metered={:?}", meta.friendly_name, meta.os_metered),
+                ),
+                AdapterCategory::UsbTether => (
+                    "INCLUDED",
+                    format!("category=usb_tether ({}) os_metered={:?}", meta.friendly_name, meta.os_metered),
+                ),
+                AdapterCategory::MobileBroadband => (
+                    "INCLUDED",
+                    format!("category=mobile_broadband ({}) os_metered={:?}", meta.friendly_name, meta.os_metered),
+                ),
+                AdapterCategory::Ethernet => (
+                    "INCLUDED",
+                    format!("category=ethernet ({}) os_metered={:?}", meta.friendly_name, meta.os_metered),
+                ),
             }
         };
 
@@ -1729,7 +1792,12 @@ async fn main() -> Result<(), String> {
     }
     create_dir_all(&cfg.output_dir).map_err(|e| format!("create_dir_all: {e}"))?;
 
-    let adapters = discover_physical_adapters()?;
+    let adapters = discover_physical_adapters_with_overrides(
+        cfg.adapter_a_name.as_deref(),
+        cfg.adapter_b_name.as_deref(),
+        cfg.adapter_a_ifindex,
+        cfg.adapter_b_ifindex,
+    )?;
     let needs_dual = cfg.modes.iter().any(|m| m.is_dual());
     let needs_a = needs_dual || cfg.modes.contains(&TrialMode::SingleA);
     let needs_b = needs_dual || cfg.modes.contains(&TrialMode::SingleB);
@@ -2253,4 +2321,125 @@ async fn main() -> Result<(), String> {
     println!("Wrote CSVs and summary to {:?}", summary_path);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use interface_discovery::classify_network_interface;
+
+    fn synthetic_iface(
+        id: &str,
+        name: &str,
+        desc: &str,
+        kind: InterfaceKind,
+        if_index: u32,
+        ipv4: &str,
+    ) -> NetworkInterface {
+        NetworkInterface {
+            id: id.into(),
+            name: name.into(),
+            description: desc.into(),
+            kind,
+            if_type: if kind == InterfaceKind::Wifi { 71 } else { 6 },
+            operational_status: OperationalStatus::Up,
+            is_up: true,
+            is_physical: kind != InterfaceKind::Virtual && kind != InterfaceKind::Loopback,
+            interface_index: if_index,
+            ipv6_interface_index: if_index,
+            addresses: vec![ipv4.parse().unwrap()],
+            gateways: vec![],
+            mac_address: Some("00:11:22:33:44:55".into()),
+            mtu: Some(1500),
+            transmit_link_speed_bps: Some(100_000_000),
+            receive_link_speed_bps: Some(100_000_000),
+            ipv4_metric: Some(25),
+            is_default_route: false,
+        }
+    }
+
+    #[test]
+    fn h1b_select_physical_adapters_works_with_renamed_ethernet_3_and_wireless_2() {
+        let wifi = synthetic_iface(
+            "{w}",
+            "Wireless 2",
+            "Intel(R) Wi-Fi 6E AX211",
+            InterfaceKind::Wifi,
+            19,
+            "192.168.1.44",
+        );
+        let usb = synthetic_iface(
+            "{u}",
+            "Ethernet 3",
+            "Remote NDIS Compatible Device",
+            InterfaceKind::Ethernet,
+            42,
+            "172.20.10.2",
+        );
+        let virt = synthetic_iface(
+            "{v}",
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+            InterfaceKind::Virtual,
+            99,
+            "172.18.0.1",
+        );
+        let classified = vec![virt, usb, wifi]
+            .into_iter()
+            .map(|iface| {
+                let meta = classify_network_interface(&iface, None, Some(false), None);
+                (iface, meta)
+            })
+            .collect();
+
+        let selected = select_physical_adapters(classified, None, None, None, None);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].name, "Wireless 2");
+        assert_eq!(selected[0].role_tag, "wifi");
+        assert_eq!(selected[1].name, "Ethernet 3");
+        assert_eq!(selected[1].role_tag, "usb_tether");
+        assert_eq!(selected[1].if_index, 42);
+    }
+
+    #[test]
+    fn h1b_select_physical_adapters_honors_adapter_b_name_and_ifindex_overrides() {
+        let wifi = synthetic_iface(
+            "{w}",
+            "Wireless 2",
+            "Intel(R) Wi-Fi 6E AX211",
+            InterfaceKind::Wifi,
+            19,
+            "192.168.1.44",
+        );
+        let usb3 = synthetic_iface(
+            "{u3}",
+            "Ethernet 3",
+            "Remote NDIS Compatible Device",
+            InterfaceKind::Ethernet,
+            42,
+            "172.20.10.2",
+        );
+        let usb4 = synthetic_iface(
+            "{u4}",
+            "Ethernet 4",
+            "Remote NDIS based Internet Sharing Device",
+            InterfaceKind::Ethernet,
+            51,
+            "10.15.37.2",
+        );
+        let classified: Vec<_> = vec![wifi, usb3, usb4]
+            .into_iter()
+            .map(|iface| {
+                let meta = classify_network_interface(&iface, None, Some(false), None);
+                (iface, meta)
+            })
+            .collect();
+
+        let by_name = select_physical_adapters(classified.clone(), None, Some("Ethernet 4"), None, None);
+        assert_eq!(by_name[1].name, "Ethernet 4");
+
+        let by_idx = select_physical_adapters(classified, None, None, None, Some(51));
+        assert_eq!(by_idx[1].name, "Ethernet 4");
+        assert_eq!(by_idx[1].if_index, 51);
+    }
 }

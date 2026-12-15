@@ -11,11 +11,11 @@
 //!    plus 1 short `<= 100 MiB` mobile run only if a phone/USB adapter is physically connected.
 
 use bonding_engine::local_proxy::{
-    is_phone_tethered_path, AffinityMode, LocalProxyConfig, LocalProxyServer, ReliabilitySettings,
+    is_metered_limited_path, AffinityMode, LocalProxyConfig, LocalProxyServer, ReliabilitySettings,
 };
 use bonding_engine::wan_registry::{WanPathRecord, WanPathRegistry, WanPolicy};
 use bonding_engine::PathHealth;
-use interface_discovery::discover_interfaces;
+use interface_discovery::discover_interfaces_classified;
 use network_core::{InterfaceKind, OperationalStatus};
 use ring::digest::{Context as Sha256Context, Digest, SHA256};
 use serde::Serialize;
@@ -56,6 +56,10 @@ struct CliConfig {
     soak_secs: u64,
     upload_rounds: usize,
     regression_secs: u64,
+    adapter_a_name: Option<String>,
+    adapter_b_name: Option<String>,
+    adapter_a_ifindex: Option<u32>,
+    adapter_b_ifindex: Option<u32>,
     output_dir: PathBuf,
 }
 
@@ -70,6 +74,10 @@ impl Default for CliConfig {
             soak_secs: DEFAULT_SOAK_SECS,
             upload_rounds: 3,
             regression_secs: 60,
+            adapter_a_name: None,
+            adapter_b_name: None,
+            adapter_a_ifindex: None,
+            adapter_b_ifindex: None,
             output_dir: PathBuf::from("bench_results/r1"),
         }
     }
@@ -148,6 +156,30 @@ fn parse_cli() -> Result<CliConfig, String> {
             }
             "--output-dir" => {
                 cfg.output_dir = PathBuf::from(next_val(i)?);
+                i += 2;
+            }
+            "--adapter-a-name" => {
+                cfg.adapter_a_name = Some(next_val(i)?);
+                i += 2;
+            }
+            "--adapter-b-name" => {
+                cfg.adapter_b_name = Some(next_val(i)?);
+                i += 2;
+            }
+            "--adapter-a-ifindex" => {
+                cfg.adapter_a_ifindex = Some(
+                    next_val(i)?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --adapter-a-ifindex: {e}"))?,
+                );
+                i += 2;
+            }
+            "--adapter-b-ifindex" => {
+                cfg.adapter_b_ifindex = Some(
+                    next_val(i)?
+                        .parse::<u32>()
+                        .map_err(|e| format!("invalid --adapter-b-ifindex: {e}"))?,
+                );
                 i += 2;
             }
             "--help" | "-h" => {
@@ -1161,8 +1193,14 @@ struct UploadBenchmarkCell {
     note: Option<String>,
 }
 
-async fn run_real_upload_benchmark(rounds: usize) -> Vec<UploadBenchmarkCell> {
-    let ifaces = match discover_interfaces() {
+async fn run_real_upload_benchmark(
+    rounds: usize,
+    adapter_a_name: Option<&str>,
+    adapter_b_name: Option<&str>,
+    adapter_a_ifindex: Option<u32>,
+    adapter_b_ifindex: Option<u32>,
+) -> Vec<UploadBenchmarkCell> {
+    let classified = match discover_interfaces_classified() {
         Ok(i) => i,
         Err(e) => {
             return vec![UploadBenchmarkCell {
@@ -1178,10 +1216,19 @@ async fn run_real_upload_benchmark(rounds: usize) -> Vec<UploadBenchmarkCell> {
         }
     };
 
+    let no_overrides = HashMap::new();
     let mut reg = WanPathRegistry::new();
-    for iface in &ifaces {
-        if iface.is_physical && iface.operational_status == OperationalStatus::Up {
-            reg.register_interface(iface);
+    for (iface, meta) in &classified {
+        if iface.is_physical
+            && iface.operational_status == OperationalStatus::Up
+            && !meta.category.is_excluded()
+        {
+            let _ = reg.register_interface_with_metadata(
+                iface,
+                meta.category,
+                meta.os_metered,
+                &no_overrides,
+            );
         }
     }
     reg.mark_eligible_paths_available();
@@ -1191,14 +1238,34 @@ async fn run_real_upload_benchmark(rounds: usize) -> Vec<UploadBenchmarkCell> {
         .filter(|p| p.is_eligible && p.available)
         .collect();
 
+    let matches_selector = |p: &WanPathRecord, name_opt: Option<&str>, idx_opt: Option<u32>| -> bool {
+        if let Some(idx) = idx_opt {
+            if p.interface_index == idx {
+                return true;
+            }
+        }
+        if let Some(needle) = name_opt {
+            let nl = needle.trim().to_lowercase();
+            if !nl.is_empty() && p.interface_name.to_lowercase().contains(&nl) {
+                return true;
+            }
+        }
+        false
+    };
+
     let mut out = Vec::new();
     let Some(wifi) = paths
         .iter()
-        .find(|p| p.kind == InterfaceKind::Wifi && !is_phone_tethered_path(p))
+        .find(|p| matches_selector(p, adapter_a_name, adapter_a_ifindex))
+        .or_else(|| {
+            paths
+                .iter()
+                .find(|p| p.kind == InterfaceKind::Wifi && !is_metered_limited_path(p))
+        })
         .cloned()
     else {
         out.push(UploadBenchmarkCell {
-            adapter: "Wi-Fi".into(),
+            adapter: "Primary Wi-Fi".into(),
             mode: "blocked".into(),
             rounds: 0,
             total_bytes: 0,
@@ -1312,19 +1379,28 @@ async fn run_real_upload_benchmark(rounds: usize) -> Vec<UploadBenchmarkCell> {
     out.push(run_upload_mode(wifi.interface_index, wifi.interface_name.clone(), 1, 4 * 1024 * 1024, rounds, "single-conn").await);
     out.push(run_upload_mode(wifi.interface_index, wifi.interface_name.clone(), 4, 2 * 1024 * 1024, rounds, "multi-conn").await);
 
-    if let Some(phone) = paths.iter().find(|p| is_phone_tethered_path(p)).cloned() {
+    if let Some(phone) = paths
+        .iter()
+        .find(|p| p.interface_index != wifi.interface_index && matches_selector(p, adapter_b_name, adapter_b_ifindex))
+        .or_else(|| {
+            paths
+                .iter()
+                .find(|p| p.interface_index != wifi.interface_index && is_metered_limited_path(p))
+        })
+        .cloned()
+    {
         // <= 100 MiB guard: single short 4 x 2 MiB = 8 MiB run
         out.push(run_upload_mode(phone.interface_index, phone.interface_name, 4, 2 * 1024 * 1024, 1, "mobile-short").await);
     } else {
         out.push(UploadBenchmarkCell {
-            adapter: "Ethernet 2 (USB mobile)".into(),
+            adapter: "Secondary USB / limited connection".into(),
             mode: "mobile-short".into(),
             rounds: 0,
             total_bytes: 0,
             median_mbps: 0.0,
             round_mbps: vec![],
             errors: 0,
-            note: Some("BLOCKED: USB phone adapter is disconnected (0 bytes spent)".into()),
+            note: Some("BLOCKED: secondary USB/limited adapter is disconnected (0 bytes spent)".into()),
         });
     }
 
@@ -1765,7 +1841,14 @@ async fn main() {
 
     if matches!(cfg.suite, SuiteMode::All | SuiteMode::Upload) {
         println!("=== [4/4] Real Upload Benchmark (rounds={}) ===", cfg.upload_rounds);
-        let cells = run_real_upload_benchmark(cfg.upload_rounds).await;
+        let cells = run_real_upload_benchmark(
+            cfg.upload_rounds,
+            cfg.adapter_a_name.as_deref(),
+            cfg.adapter_b_name.as_deref(),
+            cfg.adapter_a_ifindex,
+            cfg.adapter_b_ifindex,
+        )
+        .await;
         for c in &cells {
             println!(
                 "  Upload [{} / {}]: median={:.2} Mbps, rounds={:?}, bytes={}, errors={}, note={:?}",

@@ -30,15 +30,14 @@ fn get_active_wans() -> Vec<AdapterInfo> {
     let ifaces = discover_interfaces().unwrap_or_default();
     let mut wans = Vec::new();
     for iface in ifaces {
-        let name_lower = iface.name.to_lowercase();
-        let desc_lower = iface.description.to_lowercase();
-        let is_match = name_lower.contains("ethernet 2")
-            || desc_lower.contains("remote ndis")
-            || desc_lower.contains("internet sharing")
-            || name_lower.contains("wi-fi")
-            || name_lower.contains("wifi")
-            || desc_lower.contains("wireless")
-            || desc_lower.contains("802.11");
+        let meta = interface_discovery::classify_network_interface(&iface, None, None, None);
+        let is_match = matches!(
+            meta.category,
+            network_core::AdapterCategory::Wifi
+                | network_core::AdapterCategory::UsbTether
+                | network_core::AdapterCategory::MobileBroadband
+                | network_core::AdapterCategory::Ethernet
+        );
 
         let first_ipv4 = iface.addresses.iter().find_map(|ip| match ip {
             IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => Some(*v4),
@@ -175,8 +174,21 @@ async fn test_measure_live_dual_wan_throughput() {
         panic!("Requires 2 physical WANs, found: {}", wans.len());
     }
 
-    let usb_wan = wans.iter().find(|w| w.name.to_lowercase().contains("ethernet 2") || w.name.to_lowercase().contains("remote ndis")).expect("USB WAN");
-    let wifi_wan = wans.iter().find(|w| w.name.to_lowercase().contains("wi-fi") || w.name.to_lowercase().contains("wifi")).expect("Wi-Fi WAN");
+    let usb_wan = wans
+        .iter()
+        .find(|w| {
+            let meta = w.name.to_lowercase();
+            meta.contains("remote ndis")
+                || meta.contains("rndis")
+                || meta.contains("usb")
+                || (!meta.contains("wi-fi") && !meta.contains("wifi") && meta.contains("ethernet"))
+        })
+        .expect("Secondary USB/Ethernet WAN");
+    let wifi_wan = wans
+        .iter()
+        .find(|w| w.if_index != usb_wan.if_index && (w.name.to_lowercase().contains("wi-fi") || w.name.to_lowercase().contains("wifi")))
+        .or_else(|| wans.iter().find(|w| w.if_index != usb_wan.if_index))
+        .expect("Primary Wi-Fi WAN");
 
     println!("Detected Physical Adapters:");
     println!("  • USB Tethering (Mobile): {} (Idx: {}, IP: {}, Gateway: {:?})", usb_wan.name, usb_wan.if_index, usb_wan.ipv4, usb_wan.gateway);
